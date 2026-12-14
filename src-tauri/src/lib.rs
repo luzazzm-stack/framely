@@ -15,17 +15,30 @@ pub mod hardware;
 pub mod jobs;
 pub mod net;
 pub mod runner;
+pub mod selftest;
 pub mod settings;
 pub mod util;
 
 use tauri::{Manager, RunEvent};
 
 pub fn run() {
+    // Hidden CLI test: `Framely.exe --selftest [--model <id>]` runs the backend with no window.
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let selftest = selftest::parse_args(&args);
+    let mut context = tauri::generate_context!();
+    if selftest.is_some() {
+        selftest::attach_console();
+        context.config_mut().app.windows.clear();
+    }
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(commands::AppState::new())
-        .setup(|app| {
+        .setup(move |app| {
             catalog::set_resource_dir(app.path().resource_dir().ok());
+            if let Some(opts) = selftest {
+                tauri::async_runtime::spawn(selftest::run(app.handle().clone(), opts));
+                return Ok(());
+            }
             // Hardware detection can take a moment (nvidia-smi): do it off the UI thread.
             let handle = app.handle().clone();
             std::thread::spawn(move || {
@@ -51,7 +64,7 @@ pub fn run() {
             commands::list_gallery,
             commands::open_path,
         ])
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("error while building Framely");
 
     app.run(|handle, event| {
