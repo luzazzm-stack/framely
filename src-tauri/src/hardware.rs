@@ -410,6 +410,20 @@ pub fn disks() -> Vec<Disk> {
             if GetDriveTypeW(PCWSTR(wide.as_ptr())) != DRIVE_FIXED {
                 continue;
             }
+            // Only real local NTFS/ReFS volumes. Cloud-sync drives (Google Drive
+            // shows as a "fixed" FAT32 drive) and FAT/exFAT disks are skipped:
+            // models must never land in a synced folder, and FAT32 cannot hold
+            // files over 4 GB anyway.
+            let mut fs_name = [0u16; 32];
+            if windows::Win32::Storage::FileSystem::GetVolumeInformationW(
+                PCWSTR(wide.as_ptr()), None, None, None, None, Some(&mut fs_name),
+            ).is_err() {
+                continue;
+            }
+            let fs = String::from_utf16_lossy(&fs_name).trim_end_matches('\0').to_uppercase();
+            if fs != "NTFS" && fs != "REFS" {
+                continue;
+            }
             let (mut avail, mut total, mut free) = (0u64, 0u64, 0u64);
             if GetDiskFreeSpaceExW(PCWSTR(wide.as_ptr()), Some(&mut avail), Some(&mut total), Some(&mut free)).is_ok() {
                 out.push(Disk {
