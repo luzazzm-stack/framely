@@ -1,0 +1,213 @@
+//! Tauri commands = the IPC contract in SPEC.md. Each one is a thin wrapper over a module.
+
+use crate::catalog::{self, Catalog};
+use crate::downloads::{self, DownloadManager};
+use crate::engine::{self, EngineManager, EngineStatus};
+use crate::gallery::{self, GalleryItem};
+use crate::hardware::{self, Hardware};
+use crate::jobs::{Job, JobManager};
+use crate::runner::Runner;
+use crate::settings::{self, Settings};
+use serde_json::Value;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use tauri::{AppHandle, Manager, State};
+
+pub struct AppState {
+    pub client: reqwest::Client,
+    pub engine: Arc<EngineManager>,
+    pub runner: Runner,
+    pub downloads: Arc<DownloadManager>,
+    pub jobs: Arc<JobManager>,
+    /// Last loaded catalog (remote or bundled), so install/generate do not hit the network again.
+    pub catalog: Mutex<Option<(Catalog, &'static str)>>,
+}
+
+impl AppState {
+    pub fn new() -> Self {
+        Self {
+            client: crate::net::http_client(),
+            engine: Arc::new(EngineManager::default()),
+            runner: Runner::new(),
+            downloads: Arc::new(DownloadManager::new()),
+            jobs: Arc::new(JobManager::new()),
+            catalog: Mutex::new(None),
+        }
+    }
+
+    async fn catalog(&self, refresh: bool) -> Result<(Catalog, &'static str), String> {
+        if !refresh {
+            if let Some(c) = self.catalog.lock().unwrap().clone() {
+                return Ok(c);
+            }
+        }
+        let loaded = catalog::load(&self.client).await?;
+        *self.catalog.lock().unwrap() = Some(loaded.clone());
+        Ok(loaded)
+    }
+}
+
+async fn detect() -> Result<Hardware, String> {
+    tokio::task::spawn_blocking(hardware::detect).await.map_err(|e| e.to_string())
+}
+
+async fn load_settings() -> Result<Settings, String> {
+    tokio::task::spawn_blocking(|| settings::load(&hardware::detect()))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Let the webview show thumbnails from the output folder (asset protocol).
+pub fn allow_asset_dirs(app: &AppHandle, s: &Settings) {
+    // Static scope in tauri.conf.json covers the user profile; the chosen folders may be on any drive.
+    for dir in [&s.output_dir, &s.models_dir] {
+        let _ = std::fs::create_dir_all(dir);
+        let _ = app.asset_protocol_scope().allow_directory(PathBuf::from(dir), true);
+    }
+}
+
+#[tauri::command]
+pub async fn get_hardware() -> Result<Hardware, String> {
+    detect().await
+}
+
+#[tauri::command]
+pub async fn get_settings() -> Result<Settings, String> {
+    load_settings().await
+}
+
+#[tauri::command]
+pub async fn save_settings(app: AppHandle, settings: Settings) -> Result<(), String> {
+    let s = settings.clone();
+    tokio::task::spawn_blocking(move || settings::save(&s)).await.map_err(|e| e.to_string())??;
+    allow_asset_dirs(&app, &settings);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn get_engine_status(state: State<'_, AppState>) -> Result<EngineStatus, String> {
+    let hw = detect().await?;
+    let s = load_settings().await?;
+    let plan = engine::plan_from_gpus(&hw.gpus, &s.gpu_indices);
+    Ok(state.engine.status(&settings::engine_dir(), plan.as_ref().map_err(|e| e.as_str())))
+}
+
+#[tauri::command]
+pub async fn install_engine(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    let hw = detect().await?;
+    let s = load_settings().await?;
+    let plan = engine::plan_from_gpus(&hw.gpus, &s.gpu_indices)?;
+    state.engine.start_install(app, state.client.clone(), plan)
+}
+
+#[tauri::command]
+pub async fn get_catalog(state: State<'_, AppState>) -> Result<Value, String> {
+    let (cat, source) = state.catalog(true).await?;
+    let hw = detect().await?;
+    let s = load_settings().await?;
+    let models_dir = PathBuf::from(&s.models_dir);
+    tokio::task::spawn_blocking(move || catalog::annotate(&cat, &hw.gpus, hw.ram_gb, &models_dir, source))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn install_model(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    model_id: String,
+    variant_id: String,
+) -> Result<(), String> {
+    let (cat, _) = state.catalog(false).await?;
+    let s = load_settings().await?;
+    state
+        .downloads
+        .install(app, state.client.clone(), &cat, PathBuf::from(&s.models_dir), &model_id, &variant_id)
+}
+
+#[tauri::command]
+pub async fn cancel_download(state: State<'_, AppState>, model_id: String) -> Result<(), String> {
+    state.downloads.cancel(&model_id);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn delete_model(state: State<'_, AppState>, model_id: String) -> Result<(), String> {
+    if state.downloads.is_active(&model_id) {
+        return Err("This model is downloading. Cancel the download first.".into());
+    }
+    let s = load_settings().await?;
+    tokio::task::spawn_blocking(move || downloads::delete_model(&PathBuf::from(&s.models_dir), &model_id))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn start_engines(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    let hw = detect().await?;
+    let s = load_settings().await?;
+    let plan = engine::plan_from_gpus(&hw.gpus, &s.gpu_indices)?;
+    let status = state.engine.status(&settings::engine_dir(), Ok(&plan));
+    if !status.installed {
+        return Err("The engine is not installed yet. Finish the setup first.".into());
+    }
+    let mut chosen: Vec<_> = hw
+        .gpus
+        .iter()
+        .filter(|g| g.supported && s.gpu_indices.contains(&g.index))
+        .cloned()
+        .collect();
+    if chosen.is_empty() {
+        chosen = hw.gpus.iter().filter(|g| g.supported).cloned().collect();
+    }
+    // One PyTorch build per install: only GPUs of the installed backend can run.
+    chosen.retain(|g| g.backend == plan.backend);
+    state.runner.start(&app, &chosen, &s.models_dir)
+}
+
+#[tauri::command]
+pub async fn stop_engines(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    state.runner.stop_all(Some(&app));
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn generate(app: AppHandle, state: State<'_, AppState>, job: Job) -> Result<String, String> {
+    let (cat, _) = state.catalog(false).await?;
+    let s = load_settings().await?;
+    let model = cat
+        .models
+        .iter()
+        .find(|m| m.id == job.model_id)
+        .cloned()
+        .ok_or_else(|| format!("Unknown model: {}", job.model_id))?;
+    let models_dir = PathBuf::from(&s.models_dir);
+    let installed = downloads::installed_variant(&models_dir, &model.id)
+        .ok_or_else(|| format!("{} is not downloaded yet.", model.name))?;
+    let variant = model
+        .variants
+        .iter()
+        .find(|v| v.id == installed)
+        .cloned()
+        .ok_or_else(|| "The downloaded version is no longer in the catalog. Download it again.".to_string())?;
+    state
+        .jobs
+        .start(app, state.client.clone(), &state.runner, model, variant, s, job)
+        .await
+}
+
+#[tauri::command]
+pub async fn cancel_job(state: State<'_, AppState>, job_id: String) -> Result<(), String> {
+    state.jobs.cancel(&job_id)
+}
+
+#[tauri::command]
+pub async fn list_gallery() -> Result<Vec<GalleryItem>, String> {
+    let s = load_settings().await?;
+    Ok(gallery::list(&PathBuf::from(s.output_dir)).await)
+}
+
+#[tauri::command]
+pub async fn open_path(path: String) -> Result<(), String> {
+    gallery::open_path(&path)
+}

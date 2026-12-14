@@ -1,0 +1,957 @@
+{
+  "version": 1,
+  "models": [
+    {
+      "id": "wan22-ti2v-5b",
+      "name": "Wan 2.2 TI2V 5B",
+      "maker": "Alibaba (Wan-AI)",
+      "license": "Apache 2.0",
+      "description": "Compact 5B text-to-video and image-to-video model with a high-compression VAE. 720p at 24 fps, no audio. Runs on 8 GB cards with offloading.",
+      "modes": [
+        "t2v",
+        "i2v"
+      ],
+      "audio": false,
+      "backends": [
+        "cuda",
+        "rocm",
+        "xpu"
+      ],
+      "variants": [
+        {
+          "id": "fp16",
+          "label": "fp16",
+          "min_vram_gb": 8,
+          "rec_vram_gb": 12,
+          "min_ram_gb": 16,
+          "rec_ram_gb": 32,
+          "files": [
+            {
+              "url": "https://huggingface.co/Comfy-Org/Wan-2.2/resolve/main/split_files/diffusion_models/wan2.2_ti2v_5B_fp16.safetensors",
+              "dest": "diffusion_models/wan2.2_ti2v_5B_fp16.safetensors",
+              "size": 9999658848,
+              "sha256": "456f901338bd9eadbded3828b819109a9b68e8a525ca5cf8d0049a69fcfeca1e"
+            },
+            {
+              "url": "https://huggingface.co/Comfy-Org/Wan-2.2/resolve/main/split_files/text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors",
+              "dest": "text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors",
+              "size": 6735906897,
+              "sha256": "c3355d30191f1f066b26d93fba017ae9809dce6c627dda5f6a66eaa651204f68"
+            },
+            {
+              "url": "https://huggingface.co/Comfy-Org/Wan-2.2/resolve/main/split_files/vae/wan2.2_vae.safetensors",
+              "dest": "vae/wan2.2_vae.safetensors",
+              "size": 1409400960,
+              "sha256": "e40321bd36b9709991dae2530eb4ac303dd168276980d3e9bc4b6e2b75fed156"
+            }
+          ],
+          "workflow": {
+            "t2v": "workflows/wan22_ti2v_5b_t2v.json",
+            "i2v": "workflows/wan22_ti2v_5b_i2v.json"
+          },
+          "defaults": {
+            "width": 1280,
+            "height": 704,
+            "frames": 121,
+            "fps": 24,
+            "steps": 20
+          },
+          "est_seconds_5s_720p_16gb": 234
+        }
+      ]
+    },
+    {
+      "id": "wan22-a14b-t2v",
+      "name": "Wan 2.2 A14B Text to Video",
+      "maker": "Alibaba (Wan-AI)",
+      "license": "Apache 2.0",
+      "description": "14B mixture-of-experts text-to-video model (high-noise and low-noise experts). Best open-model motion quality here, no audio. Runs 4 steps with the Lightning LoRA.",
+      "modes": [
+        "t2v"
+      ],
+      "audio": false,
+      "backends": [
+        "cuda",
+        "rocm",
+        "xpu"
+      ],
+      "variants": [
+        {
+          "id": "fp8-lightning",
+          "label": "fp8 + 4-step Lightning LoRA",
+          "min_vram_gb": 12,
+          "rec_vram_gb": 16,
+          "min_ram_gb": 32,
+          "rec_ram_gb": 64,
+          "files": [
+            {
+              "url": "https://huggingface.co/Comfy-Org/Wan-2.2/resolve/main/split_files/diffusion_models/wan2.2_t2v_high_noise_14B_fp8_scaled.safetensors",
+              "dest": "diffusion_models/wan2.2_t2v_high_noise_14B_fp8_scaled.safetensors",
+              "size": 14293923632,
+              "sha256": "cad711ae211c8b23455ec68cd6a190a33a3d874234a77eb57266d73f8f0e6c9f"
+            },
+            {
+              "url": "https://huggingface.co/Comfy-Org/Wan-2.2/resolve/main/split_files/diffusion_models/wan2.2_t2v_low_noise_14B_fp8_scaled.safetensors",
+              "dest": "diffusion_models/wan2.2_t2v_low_noise_14B_fp8_scaled.safetensors",
+              "size": 14293923632,
+              "sha256": "e71b96d7c82e638694c5e7fb98fac4bfb0e4ddc5fbbb4b1df40da8f0f1278a97"
+            },
+            {
+              "url": "https://huggingface.co/Comfy-Org/Wan-2.2/resolve/main/split_files/loras/wan2.2_t2v_lightx2v_4steps_lora_v1.1_high_noise.safetensors",
+              "dest": "loras/wan2.2_t2v_lightx2v_4steps_lora_v1.1_high_noise.safetensors",
+              "size": 1226977424,
+              "sha256": "698321cb86bd30c4af06c9b84e656a1048c8cb54e06d50694536fb5de37fde41"
+            },
+            {
+              "url": "https://huggingface.co/Comfy-Org/Wan-2.2/resolve/main/split_files/loras/wan2.2_t2v_lightx2v_4steps_lora_v1.1_low_noise.safetensors",
+              "dest": "loras/wan2.2_t2v_lightx2v_4steps_lora_v1.1_low_noise.safetensors",
+              "size": 1226977424,
+              "sha256": "ec95216e614b3c132c11bfb387b11feedf62163150ccc9068bca8a189771e75a"
+            },
+            {
+              "url": "https://huggingface.co/Comfy-Org/Wan-2.2/resolve/main/split_files/text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors",
+              "dest": "text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors",
+              "size": 6735906897,
+              "sha256": "c3355d30191f1f066b26d93fba017ae9809dce6c627dda5f6a66eaa651204f68"
+            },
+            {
+              "url": "https://huggingface.co/Comfy-Org/Wan-2.2/resolve/main/split_files/vae/wan_2.1_vae.safetensors",
+              "dest": "vae/wan_2.1_vae.safetensors",
+              "size": 253815318,
+              "sha256": "2fc39d31359a4b0a64f55876d8ff7fa8d780956ae2cb13463b0223e15148976b"
+            }
+          ],
+          "workflow": {
+            "t2v": "workflows/wan22_a14b_t2v_fp8_lightning.json"
+          },
+          "defaults": {
+            "width": 832,
+            "height": 480,
+            "frames": 81,
+            "fps": 16,
+            "steps": 4
+          },
+          "est_seconds_5s_720p_16gb": 226
+        },
+        {
+          "id": "gguf-q8-lightning",
+          "label": "GGUF Q8_0 + 4-step Lightning LoRA",
+          "min_vram_gb": 12,
+          "rec_vram_gb": 16,
+          "min_ram_gb": 32,
+          "rec_ram_gb": 64,
+          "files": [
+            {
+              "url": "https://huggingface.co/QuantStack/Wan2.2-T2V-A14B-GGUF/resolve/main/HighNoise/Wan2.2-T2V-A14B-HighNoise-Q8_0.gguf",
+              "dest": "diffusion_models/Wan2.2-T2V-A14B-HighNoise-Q8_0.gguf",
+              "size": 15404970496,
+              "sha256": "e15fecd4ce8f7effe1c4d9ab2c51d37b071bf3dd8b7f1b73e9fc27ac28f6820a"
+            },
+            {
+              "url": "https://huggingface.co/QuantStack/Wan2.2-T2V-A14B-GGUF/resolve/main/LowNoise/Wan2.2-T2V-A14B-LowNoise-Q8_0.gguf",
+              "dest": "diffusion_models/Wan2.2-T2V-A14B-LowNoise-Q8_0.gguf",
+              "size": 15404970496,
+              "sha256": "71574f62260f3ba305c31085c922a2b1b6672dbfdbe07717c066688ea56966fc"
+            },
+            {
+              "url": "https://huggingface.co/Comfy-Org/Wan-2.2/resolve/main/split_files/loras/wan2.2_t2v_lightx2v_4steps_lora_v1.1_high_noise.safetensors",
+              "dest": "loras/wan2.2_t2v_lightx2v_4steps_lora_v1.1_high_noise.safetensors",
+              "size": 1226977424,
+              "sha256": "698321cb86bd30c4af06c9b84e656a1048c8cb54e06d50694536fb5de37fde41"
+            },
+            {
+              "url": "https://huggingface.co/Comfy-Org/Wan-2.2/resolve/main/split_files/loras/wan2.2_t2v_lightx2v_4steps_lora_v1.1_low_noise.safetensors",
+              "dest": "loras/wan2.2_t2v_lightx2v_4steps_lora_v1.1_low_noise.safetensors",
+              "size": 1226977424,
+              "sha256": "ec95216e614b3c132c11bfb387b11feedf62163150ccc9068bca8a189771e75a"
+            },
+            {
+              "url": "https://huggingface.co/Comfy-Org/Wan-2.2/resolve/main/split_files/text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors",
+              "dest": "text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors",
+              "size": 6735906897,
+              "sha256": "c3355d30191f1f066b26d93fba017ae9809dce6c627dda5f6a66eaa651204f68"
+            },
+            {
+              "url": "https://huggingface.co/Comfy-Org/Wan-2.2/resolve/main/split_files/vae/wan_2.1_vae.safetensors",
+              "dest": "vae/wan_2.1_vae.safetensors",
+              "size": 253815318,
+              "sha256": "2fc39d31359a4b0a64f55876d8ff7fa8d780956ae2cb13463b0223e15148976b"
+            }
+          ],
+          "workflow": {
+            "t2v": "workflows/wan22_a14b_t2v_gguf_q8_0_lightning.json"
+          },
+          "defaults": {
+            "width": 832,
+            "height": 480,
+            "frames": 81,
+            "fps": 16,
+            "steps": 4
+          },
+          "est_seconds_5s_720p_16gb": null
+        },
+        {
+          "id": "gguf-q5-lightning",
+          "label": "GGUF Q5_K_M + 4-step Lightning LoRA",
+          "min_vram_gb": 10,
+          "rec_vram_gb": 12,
+          "min_ram_gb": 32,
+          "rec_ram_gb": 64,
+          "files": [
+            {
+              "url": "https://huggingface.co/QuantStack/Wan2.2-T2V-A14B-GGUF/resolve/main/HighNoise/Wan2.2-T2V-A14B-HighNoise-Q5_K_M.gguf",
+              "dest": "diffusion_models/Wan2.2-T2V-A14B-HighNoise-Q5_K_M.gguf",
+              "size": 10790416896,
+              "sha256": "fe704eb3541b09edb9cb675d58443bebccbabba0c9f5353305a6e01d9d9a2478"
+            },
+            {
+              "url": "https://huggingface.co/QuantStack/Wan2.2-T2V-A14B-GGUF/resolve/main/LowNoise/Wan2.2-T2V-A14B-LowNoise-Q5_K_M.gguf",
+              "dest": "diffusion_models/Wan2.2-T2V-A14B-LowNoise-Q5_K_M.gguf",
+              "size": 10790416896,
+              "sha256": "67242c61f055eb40c70fb421eb7dc1bdfde9c535f47c165fdfbf0b81b8b535dd"
+            },
+            {
+              "url": "https://huggingface.co/Comfy-Org/Wan-2.2/resolve/main/split_files/loras/wan2.2_t2v_lightx2v_4steps_lora_v1.1_high_noise.safetensors",
+              "dest": "loras/wan2.2_t2v_lightx2v_4steps_lora_v1.1_high_noise.safetensors",
+              "size": 1226977424,
+              "sha256": "698321cb86bd30c4af06c9b84e656a1048c8cb54e06d50694536fb5de37fde41"
+            },
+            {
+              "url": "https://huggingface.co/Comfy-Org/Wan-2.2/resolve/main/split_files/loras/wan2.2_t2v_lightx2v_4steps_lora_v1.1_low_noise.safetensors",
+              "dest": "loras/wan2.2_t2v_lightx2v_4steps_lora_v1.1_low_noise.safetensors",
+              "size": 1226977424,
+              "sha256": "ec95216e614b3c132c11bfb387b11feedf62163150ccc9068bca8a189771e75a"
+            },
+            {
+              "url": "https://huggingface.co/Comfy-Org/Wan-2.2/resolve/main/split_files/text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors",
+              "dest": "text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors",
+              "size": 6735906897,
+              "sha256": "c3355d30191f1f066b26d93fba017ae9809dce6c627dda5f6a66eaa651204f68"
+            },
+            {
+              "url": "https://huggingface.co/Comfy-Org/Wan-2.2/resolve/main/split_files/vae/wan_2.1_vae.safetensors",
+              "dest": "vae/wan_2.1_vae.safetensors",
+              "size": 253815318,
+              "sha256": "2fc39d31359a4b0a64f55876d8ff7fa8d780956ae2cb13463b0223e15148976b"
+            }
+          ],
+          "workflow": {
+            "t2v": "workflows/wan22_a14b_t2v_gguf_q5_k_m_lightning.json"
+          },
+          "defaults": {
+            "width": 832,
+            "height": 480,
+            "frames": 81,
+            "fps": 16,
+            "steps": 4
+          },
+          "est_seconds_5s_720p_16gb": null
+        },
+        {
+          "id": "gguf-q4-lightning",
+          "label": "GGUF Q4_K_M + 4-step Lightning LoRA",
+          "min_vram_gb": 8,
+          "rec_vram_gb": 12,
+          "min_ram_gb": 32,
+          "rec_ram_gb": 64,
+          "files": [
+            {
+              "url": "https://huggingface.co/QuantStack/Wan2.2-T2V-A14B-GGUF/resolve/main/HighNoise/Wan2.2-T2V-A14B-HighNoise-Q4_K_M.gguf",
+              "dest": "diffusion_models/Wan2.2-T2V-A14B-HighNoise-Q4_K_M.gguf",
+              "size": 9650090496,
+              "sha256": "e0c490c6e316fd91ff52034e4ca66b825717e33ff11624585c0ccfcb5d410c59"
+            },
+            {
+              "url": "https://huggingface.co/QuantStack/Wan2.2-T2V-A14B-GGUF/resolve/main/LowNoise/Wan2.2-T2V-A14B-LowNoise-Q4_K_M.gguf",
+              "dest": "diffusion_models/Wan2.2-T2V-A14B-LowNoise-Q4_K_M.gguf",
+              "size": 9650090496,
+              "sha256": "091a5bae02e14aa016bc9b10a7892efda4c629346b81c5dcebbe30ea2ac8923a"
+            },
+            {
+              "url": "https://huggingface.co/Comfy-Org/Wan-2.2/resolve/main/split_files/loras/wan2.2_t2v_lightx2v_4steps_lora_v1.1_high_noise.safetensors",
+              "dest": "loras/wan2.2_t2v_lightx2v_4steps_lora_v1.1_high_noise.safetensors",
+              "size": 1226977424,
+              "sha256": "698321cb86bd30c4af06c9b84e656a1048c8cb54e06d50694536fb5de37fde41"
+            },
+            {
+              "url": "https://huggingface.co/Comfy-Org/Wan-2.2/resolve/main/split_files/loras/wan2.2_t2v_lightx2v_4steps_lora_v1.1_low_noise.safetensors",
+              "dest": "loras/wan2.2_t2v_lightx2v_4steps_lora_v1.1_low_noise.safetensors",
+              "size": 1226977424,
+              "sha256": "ec95216e614b3c132c11bfb387b11feedf62163150ccc9068bca8a189771e75a"
+            },
+            {
+              "url": "https://huggingface.co/Comfy-Org/Wan-2.2/resolve/main/split_files/text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors",
+              "dest": "text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors",
+              "size": 6735906897,
+              "sha256": "c3355d30191f1f066b26d93fba017ae9809dce6c627dda5f6a66eaa651204f68"
+            },
+            {
+              "url": "https://huggingface.co/Comfy-Org/Wan-2.2/resolve/main/split_files/vae/wan_2.1_vae.safetensors",
+              "dest": "vae/wan_2.1_vae.safetensors",
+              "size": 253815318,
+              "sha256": "2fc39d31359a4b0a64f55876d8ff7fa8d780956ae2cb13463b0223e15148976b"
+            }
+          ],
+          "workflow": {
+            "t2v": "workflows/wan22_a14b_t2v_gguf_q4_k_m_lightning.json"
+          },
+          "defaults": {
+            "width": 832,
+            "height": 480,
+            "frames": 81,
+            "fps": 16,
+            "steps": 4
+          },
+          "est_seconds_5s_720p_16gb": null
+        }
+      ]
+    },
+    {
+      "id": "wan22-a14b-i2v",
+      "name": "Wan 2.2 A14B Image to Video",
+      "maker": "Alibaba (Wan-AI)",
+      "license": "Apache 2.0",
+      "description": "14B mixture-of-experts image-to-video model (high-noise and low-noise experts). Best open-model motion quality here, no audio. Runs 4 steps with the Lightning LoRA.",
+      "modes": [
+        "i2v"
+      ],
+      "audio": false,
+      "backends": [
+        "cuda",
+        "rocm",
+        "xpu"
+      ],
+      "variants": [
+        {
+          "id": "fp8-lightning",
+          "label": "fp8 + 4-step Lightning LoRA",
+          "min_vram_gb": 12,
+          "rec_vram_gb": 16,
+          "min_ram_gb": 32,
+          "rec_ram_gb": 64,
+          "files": [
+            {
+              "url": "https://huggingface.co/Comfy-Org/Wan-2.2/resolve/main/split_files/diffusion_models/wan2.2_i2v_high_noise_14B_fp8_scaled.safetensors",
+              "dest": "diffusion_models/wan2.2_i2v_high_noise_14B_fp8_scaled.safetensors",
+              "size": 14294742832,
+              "sha256": "6122e79d55e0f235698d11d657f3b196c5273c830da00b2b013c5a048d5e6a42"
+            },
+            {
+              "url": "https://huggingface.co/Comfy-Org/Wan-2.2/resolve/main/split_files/diffusion_models/wan2.2_i2v_low_noise_14B_fp8_scaled.safetensors",
+              "dest": "diffusion_models/wan2.2_i2v_low_noise_14B_fp8_scaled.safetensors",
+              "size": 14294742832,
+              "sha256": "5471a457b6ac404202a5fbe6c11595a3d5641fc766b00f38763f72303fffc21e"
+            },
+            {
+              "url": "https://huggingface.co/Comfy-Org/Wan-2.2/resolve/main/split_files/loras/wan2.2_i2v_lightx2v_4steps_lora_v1_high_noise.safetensors",
+              "dest": "loras/wan2.2_i2v_lightx2v_4steps_lora_v1_high_noise.safetensors",
+              "size": 1226977424,
+              "sha256": "d176c808d6fc461999b68e321efcb7501b20b8c3797523ed0df14f7d1deff11e"
+            },
+            {
+              "url": "https://huggingface.co/Comfy-Org/Wan-2.2/resolve/main/split_files/loras/wan2.2_i2v_lightx2v_4steps_lora_v1_low_noise.safetensors",
+              "dest": "loras/wan2.2_i2v_lightx2v_4steps_lora_v1_low_noise.safetensors",
+              "size": 1226977424,
+              "sha256": "024f21de095bc8fad9809ded3e9e49a2e170dcf27075da8145ba7d60d8aab7f9"
+            },
+            {
+              "url": "https://huggingface.co/Comfy-Org/Wan-2.2/resolve/main/split_files/text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors",
+              "dest": "text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors",
+              "size": 6735906897,
+              "sha256": "c3355d30191f1f066b26d93fba017ae9809dce6c627dda5f6a66eaa651204f68"
+            },
+            {
+              "url": "https://huggingface.co/Comfy-Org/Wan-2.2/resolve/main/split_files/vae/wan_2.1_vae.safetensors",
+              "dest": "vae/wan_2.1_vae.safetensors",
+              "size": 253815318,
+              "sha256": "2fc39d31359a4b0a64f55876d8ff7fa8d780956ae2cb13463b0223e15148976b"
+            }
+          ],
+          "workflow": {
+            "i2v": "workflows/wan22_a14b_i2v_fp8_lightning.json"
+          },
+          "defaults": {
+            "width": 832,
+            "height": 480,
+            "frames": 81,
+            "fps": 16,
+            "steps": 4
+          },
+          "est_seconds_5s_720p_16gb": 226
+        },
+        {
+          "id": "gguf-q8-lightning",
+          "label": "GGUF Q8_0 + 4-step Lightning LoRA",
+          "min_vram_gb": 12,
+          "rec_vram_gb": 16,
+          "min_ram_gb": 32,
+          "rec_ram_gb": 64,
+          "files": [
+            {
+              "url": "https://huggingface.co/QuantStack/Wan2.2-I2V-A14B-GGUF/resolve/main/HighNoise/Wan2.2-I2V-A14B-HighNoise-Q8_0.gguf",
+              "dest": "diffusion_models/Wan2.2-I2V-A14B-HighNoise-Q8_0.gguf",
+              "size": 15406608896,
+              "sha256": "619a66032c28e1b27882dfccc0bf93e51edb1491e8d4e4c6f291726abe4de8aa"
+            },
+            {
+              "url": "https://huggingface.co/QuantStack/Wan2.2-I2V-A14B-GGUF/resolve/main/LowNoise/Wan2.2-I2V-A14B-LowNoise-Q8_0.gguf",
+              "dest": "diffusion_models/Wan2.2-I2V-A14B-LowNoise-Q8_0.gguf",
+              "size": 15406608896,
+              "sha256": "029c7adc74de4f7804905c5e4fb9335d0862cd2fc37191df526aeac13b64425e"
+            },
+            {
+              "url": "https://huggingface.co/Comfy-Org/Wan-2.2/resolve/main/split_files/loras/wan2.2_i2v_lightx2v_4steps_lora_v1_high_noise.safetensors",
+              "dest": "loras/wan2.2_i2v_lightx2v_4steps_lora_v1_high_noise.safetensors",
+              "size": 1226977424,
+              "sha256": "d176c808d6fc461999b68e321efcb7501b20b8c3797523ed0df14f7d1deff11e"
+            },
+            {
+              "url": "https://huggingface.co/Comfy-Org/Wan-2.2/resolve/main/split_files/loras/wan2.2_i2v_lightx2v_4steps_lora_v1_low_noise.safetensors",
+              "dest": "loras/wan2.2_i2v_lightx2v_4steps_lora_v1_low_noise.safetensors",
+              "size": 1226977424,
+              "sha256": "024f21de095bc8fad9809ded3e9e49a2e170dcf27075da8145ba7d60d8aab7f9"
+            },
+            {
+              "url": "https://huggingface.co/Comfy-Org/Wan-2.2/resolve/main/split_files/text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors",
+              "dest": "text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors",
+              "size": 6735906897,
+              "sha256": "c3355d30191f1f066b26d93fba017ae9809dce6c627dda5f6a66eaa651204f68"
+            },
+            {
+              "url": "https://huggingface.co/Comfy-Org/Wan-2.2/resolve/main/split_files/vae/wan_2.1_vae.safetensors",
+              "dest": "vae/wan_2.1_vae.safetensors",
+              "size": 253815318,
+              "sha256": "2fc39d31359a4b0a64f55876d8ff7fa8d780956ae2cb13463b0223e15148976b"
+            }
+          ],
+          "workflow": {
+            "i2v": "workflows/wan22_a14b_i2v_gguf_q8_0_lightning.json"
+          },
+          "defaults": {
+            "width": 832,
+            "height": 480,
+            "frames": 81,
+            "fps": 16,
+            "steps": 4
+          },
+          "est_seconds_5s_720p_16gb": null
+        },
+        {
+          "id": "gguf-q5-lightning",
+          "label": "GGUF Q5_K_M + 4-step Lightning LoRA",
+          "min_vram_gb": 10,
+          "rec_vram_gb": 12,
+          "min_ram_gb": 32,
+          "rec_ram_gb": 64,
+          "files": [
+            {
+              "url": "https://huggingface.co/QuantStack/Wan2.2-I2V-A14B-GGUF/resolve/main/HighNoise/Wan2.2-I2V-A14B-HighNoise-Q5_K_M.gguf",
+              "dest": "diffusion_models/Wan2.2-I2V-A14B-HighNoise-Q5_K_M.gguf",
+              "size": 10792055296,
+              "sha256": "163e9e5ae7ff83a4598d55242c767384be8909749dc07240d388a24838e8bac6"
+            },
+            {
+              "url": "https://huggingface.co/QuantStack/Wan2.2-I2V-A14B-GGUF/resolve/main/LowNoise/Wan2.2-I2V-A14B-LowNoise-Q5_K_M.gguf",
+              "dest": "diffusion_models/Wan2.2-I2V-A14B-LowNoise-Q5_K_M.gguf",
+              "size": 10792055296,
+              "sha256": "c5affcba15576959fa6d63c18261275b6407c3edd5ad3d8ab1c420e96f9d05d0"
+            },
+            {
+              "url": "https://huggingface.co/Comfy-Org/Wan-2.2/resolve/main/split_files/loras/wan2.2_i2v_lightx2v_4steps_lora_v1_high_noise.safetensors",
+              "dest": "loras/wan2.2_i2v_lightx2v_4steps_lora_v1_high_noise.safetensors",
+              "size": 1226977424,
+              "sha256": "d176c808d6fc461999b68e321efcb7501b20b8c3797523ed0df14f7d1deff11e"
+            },
+            {
+              "url": "https://huggingface.co/Comfy-Org/Wan-2.2/resolve/main/split_files/loras/wan2.2_i2v_lightx2v_4steps_lora_v1_low_noise.safetensors",
+              "dest": "loras/wan2.2_i2v_lightx2v_4steps_lora_v1_low_noise.safetensors",
+              "size": 1226977424,
+              "sha256": "024f21de095bc8fad9809ded3e9e49a2e170dcf27075da8145ba7d60d8aab7f9"
+            },
+            {
+              "url": "https://huggingface.co/Comfy-Org/Wan-2.2/resolve/main/split_files/text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors",
+              "dest": "text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors",
+              "size": 6735906897,
+              "sha256": "c3355d30191f1f066b26d93fba017ae9809dce6c627dda5f6a66eaa651204f68"
+            },
+            {
+              "url": "https://huggingface.co/Comfy-Org/Wan-2.2/resolve/main/split_files/vae/wan_2.1_vae.safetensors",
+              "dest": "vae/wan_2.1_vae.safetensors",
+              "size": 253815318,
+              "sha256": "2fc39d31359a4b0a64f55876d8ff7fa8d780956ae2cb13463b0223e15148976b"
+            }
+          ],
+          "workflow": {
+            "i2v": "workflows/wan22_a14b_i2v_gguf_q5_k_m_lightning.json"
+          },
+          "defaults": {
+            "width": 832,
+            "height": 480,
+            "frames": 81,
+            "fps": 16,
+            "steps": 4
+          },
+          "est_seconds_5s_720p_16gb": null
+        },
+        {
+          "id": "gguf-q4-lightning",
+          "label": "GGUF Q4_K_M + 4-step Lightning LoRA",
+          "min_vram_gb": 8,
+          "rec_vram_gb": 12,
+          "min_ram_gb": 32,
+          "rec_ram_gb": 64,
+          "files": [
+            {
+              "url": "https://huggingface.co/QuantStack/Wan2.2-I2V-A14B-GGUF/resolve/main/HighNoise/Wan2.2-I2V-A14B-HighNoise-Q4_K_M.gguf",
+              "dest": "diffusion_models/Wan2.2-I2V-A14B-HighNoise-Q4_K_M.gguf",
+              "size": 9651728896,
+              "sha256": "836250abfaa3411694e2c9cf3a0cc18265329d5156d81aa116d5366b0f8f02e7"
+            },
+            {
+              "url": "https://huggingface.co/QuantStack/Wan2.2-I2V-A14B-GGUF/resolve/main/LowNoise/Wan2.2-I2V-A14B-LowNoise-Q4_K_M.gguf",
+              "dest": "diffusion_models/Wan2.2-I2V-A14B-LowNoise-Q4_K_M.gguf",
+              "size": 9651728896,
+              "sha256": "e2f98d834af009d035c6b0918268f2eba0aa8a63025ce942277e2384d40b0866"
+            },
+            {
+              "url": "https://huggingface.co/Comfy-Org/Wan-2.2/resolve/main/split_files/loras/wan2.2_i2v_lightx2v_4steps_lora_v1_high_noise.safetensors",
+              "dest": "loras/wan2.2_i2v_lightx2v_4steps_lora_v1_high_noise.safetensors",
+              "size": 1226977424,
+              "sha256": "d176c808d6fc461999b68e321efcb7501b20b8c3797523ed0df14f7d1deff11e"
+            },
+            {
+              "url": "https://huggingface.co/Comfy-Org/Wan-2.2/resolve/main/split_files/loras/wan2.2_i2v_lightx2v_4steps_lora_v1_low_noise.safetensors",
+              "dest": "loras/wan2.2_i2v_lightx2v_4steps_lora_v1_low_noise.safetensors",
+              "size": 1226977424,
+              "sha256": "024f21de095bc8fad9809ded3e9e49a2e170dcf27075da8145ba7d60d8aab7f9"
+            },
+            {
+              "url": "https://huggingface.co/Comfy-Org/Wan-2.2/resolve/main/split_files/text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors",
+              "dest": "text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors",
+              "size": 6735906897,
+              "sha256": "c3355d30191f1f066b26d93fba017ae9809dce6c627dda5f6a66eaa651204f68"
+            },
+            {
+              "url": "https://huggingface.co/Comfy-Org/Wan-2.2/resolve/main/split_files/vae/wan_2.1_vae.safetensors",
+              "dest": "vae/wan_2.1_vae.safetensors",
+              "size": 253815318,
+              "sha256": "2fc39d31359a4b0a64f55876d8ff7fa8d780956ae2cb13463b0223e15148976b"
+            }
+          ],
+          "workflow": {
+            "i2v": "workflows/wan22_a14b_i2v_gguf_q4_k_m_lightning.json"
+          },
+          "defaults": {
+            "width": 832,
+            "height": 480,
+            "frames": 81,
+            "fps": 16,
+            "steps": 4
+          },
+          "est_seconds_5s_720p_16gb": null
+        }
+      ]
+    },
+    {
+      "id": "ltxv-098-2b-distilled",
+      "name": "LTX-Video 0.9.8 2B distilled",
+      "maker": "Lightricks",
+      "license": "LTX-Video Open Weights License (free for companies under USD 10M yearly revenue)",
+      "description": "Very fast small video model. 5 s at 1216x704 in about 23 s on a 16 GB card. No audio. Needs long, detailed prompts.",
+      "modes": [
+        "t2v",
+        "i2v"
+      ],
+      "audio": false,
+      "backends": [
+        "cuda",
+        "rocm",
+        "xpu"
+      ],
+      "variants": [
+        {
+          "id": "bf16",
+          "label": "bf16",
+          "min_vram_gb": 8,
+          "rec_vram_gb": 12,
+          "min_ram_gb": 16,
+          "rec_ram_gb": 32,
+          "files": [
+            {
+              "url": "https://huggingface.co/Lightricks/LTX-Video/resolve/main/ltxv-2b-0.9.8-distilled.safetensors",
+              "dest": "checkpoints/ltxv-2b-0.9.8-distilled.safetensors",
+              "size": 6340744492,
+              "sha256": "76aa8c4786af752fa6f951947129d5290c3c6c0b2fadcadea6b5e114ae2cad8f"
+            },
+            {
+              "url": "https://huggingface.co/comfyanonymous/flux_text_encoders/resolve/main/t5xxl_fp8_e4m3fn_scaled.safetensors",
+              "dest": "text_encoders/t5xxl_fp8_e4m3fn_scaled.safetensors",
+              "size": 5157348688,
+              "sha256": "a498f0485dc9536735258018417c3fd7758dc3bccc0a645feaa472b34955557a"
+            }
+          ],
+          "workflow": {
+            "t2v": "workflows/ltxv_2b_distilled_t2v.json",
+            "i2v": "workflows/ltxv_2b_distilled_i2v.json"
+          },
+          "defaults": {
+            "width": 1216,
+            "height": 704,
+            "frames": 121,
+            "fps": 24,
+            "steps": 8
+          },
+          "est_seconds_5s_720p_16gb": 23
+        }
+      ]
+    },
+    {
+      "id": "ltx23-22b-distilled",
+      "name": "LTX-2.3 22B distilled",
+      "maker": "Lightricks",
+      "license": "LTX-2 Community License (free for companies under USD 10M yearly revenue)",
+      "description": "22B video model that makes synchronized audio with the video (speech, effects, music). Single-stage distilled recipe, 8 steps. Large download and needs a lot of system RAM.",
+      "modes": [
+        "t2v",
+        "i2v"
+      ],
+      "audio": true,
+      "backends": [
+        "cuda"
+      ],
+      "variants": [
+        {
+          "id": "fp8",
+          "label": "fp8 distilled",
+          "min_vram_gb": 16,
+          "rec_vram_gb": 24,
+          "min_ram_gb": 48,
+          "rec_ram_gb": 64,
+          "files": [
+            {
+              "url": "https://huggingface.co/Lightricks/LTX-2.3-fp8/resolve/main/ltx-2.3-22b-distilled-fp8.safetensors",
+              "dest": "checkpoints/ltx-2.3-22b-distilled-fp8.safetensors",
+              "size": 29531884062,
+              "sha256": "d9646b6f2d5c42d337b23671634c43bfeece6989644f51b4a3aa088465ccd3b2"
+            },
+            {
+              "url": "https://huggingface.co/Comfy-Org/ltx-2/resolve/main/split_files/text_encoders/gemma_3_12B_it_fp4_mixed.safetensors",
+              "dest": "text_encoders/gemma_3_12B_it_fp4_mixed.safetensors",
+              "size": 9447702218,
+              "sha256": "aaca463d11e6d8d2a4bdb0d6299214c15ef78a3f73e0ef8113d5a9d0219b3f6d"
+            }
+          ],
+          "workflow": {
+            "t2v": "workflows/ltx23_distilled_t2v.json",
+            "i2v": "workflows/ltx23_distilled_i2v.json"
+          },
+          "defaults": {
+            "width": 1280,
+            "height": 704,
+            "frames": 121,
+            "fps": 24,
+            "steps": 8
+          },
+          "est_seconds_5s_720p_16gb": 45
+        }
+      ]
+    },
+    {
+      "id": "hunyuan-video-15-t2v",
+      "name": "HunyuanVideo 1.5 text to video",
+      "maker": "Tencent",
+      "license": "Tencent Hunyuan Community License (not usable in the EU, UK or South Korea)",
+      "description": "8.3B text-to-video model with strong motion following. Slower than the others, light on system RAM. No audio.",
+      "modes": [
+        "t2v"
+      ],
+      "audio": false,
+      "backends": [
+        "cuda",
+        "rocm",
+        "xpu"
+      ],
+      "variants": [
+        {
+          "id": "720p-fp16",
+          "label": "720p fp16 (cast to fp8 on load)",
+          "min_vram_gb": 16,
+          "rec_vram_gb": 24,
+          "min_ram_gb": 32,
+          "rec_ram_gb": 48,
+          "files": [
+            {
+              "url": "https://huggingface.co/Comfy-Org/Hunyuan-Video-1.5/resolve/main/split_files/diffusion_models/hunyuanvideo1.5_720p_t2v_fp16.safetensors",
+              "dest": "diffusion_models/hunyuanvideo1.5_720p_t2v_fp16.safetensors",
+              "size": 16653368128,
+              "sha256": "4f05e2a31b51b7ddee3ef336d234e0932001cbdc85887da15451069fda3e1d05"
+            },
+            {
+              "url": "https://huggingface.co/Comfy-Org/Hunyuan-Video-1.5/resolve/main/split_files/text_encoders/qwen_2.5_vl_7b_fp8_scaled.safetensors",
+              "dest": "text_encoders/qwen_2.5_vl_7b_fp8_scaled.safetensors",
+              "size": 9384670680,
+              "sha256": "cb5636d852a0ea6a9075ab1bef496c0db7aef13c02350571e388aea959c5c0b4"
+            },
+            {
+              "url": "https://huggingface.co/Comfy-Org/Hunyuan-Video-1.5/resolve/main/split_files/text_encoders/byt5_small_glyphxl_fp16.safetensors",
+              "dest": "text_encoders/byt5_small_glyphxl_fp16.safetensors",
+              "size": 438643184,
+              "sha256": "516910bb4c9b225370290e40585d1b0e6c8cd3583690f7eec2f7fb593990fb48"
+            },
+            {
+              "url": "https://huggingface.co/Comfy-Org/Hunyuan-Video-1.5/resolve/main/split_files/vae/hunyuanvideo15_vae_fp16.safetensors",
+              "dest": "vae/hunyuanvideo15_vae_fp16.safetensors",
+              "size": 2521292758,
+              "sha256": "e7c3091949c27e2d55ae6d5df917b99dadfebbf308e5a50d0ade0d16c90297ae"
+            }
+          ],
+          "workflow": {
+            "t2v": "workflows/hunyuan15_720p_t2v.json"
+          },
+          "defaults": {
+            "width": 1280,
+            "height": 720,
+            "frames": 121,
+            "fps": 24,
+            "steps": 20
+          },
+          "est_seconds_5s_720p_16gb": null
+        },
+        {
+          "id": "480p-fp8",
+          "label": "480p fp8 CFG-distilled",
+          "min_vram_gb": 12,
+          "rec_vram_gb": 16,
+          "min_ram_gb": 24,
+          "rec_ram_gb": 32,
+          "files": [
+            {
+              "url": "https://huggingface.co/Comfy-Org/Hunyuan-Video-1.5/resolve/main/split_files/diffusion_models/hunyuanvideo1.5_480p_t2v_cfg_distilled_fp8_scaled.safetensors",
+              "dest": "diffusion_models/hunyuanvideo1.5_480p_t2v_cfg_distilled_fp8_scaled.safetensors",
+              "size": 8330399746,
+              "sha256": "e1dbece6b36d4a3baf7a371e655c127db11233195c5dde44ce0c08831f92b7df"
+            },
+            {
+              "url": "https://huggingface.co/Comfy-Org/Hunyuan-Video-1.5/resolve/main/split_files/text_encoders/qwen_2.5_vl_7b_fp8_scaled.safetensors",
+              "dest": "text_encoders/qwen_2.5_vl_7b_fp8_scaled.safetensors",
+              "size": 9384670680,
+              "sha256": "cb5636d852a0ea6a9075ab1bef496c0db7aef13c02350571e388aea959c5c0b4"
+            },
+            {
+              "url": "https://huggingface.co/Comfy-Org/Hunyuan-Video-1.5/resolve/main/split_files/text_encoders/byt5_small_glyphxl_fp16.safetensors",
+              "dest": "text_encoders/byt5_small_glyphxl_fp16.safetensors",
+              "size": 438643184,
+              "sha256": "516910bb4c9b225370290e40585d1b0e6c8cd3583690f7eec2f7fb593990fb48"
+            },
+            {
+              "url": "https://huggingface.co/Comfy-Org/Hunyuan-Video-1.5/resolve/main/split_files/vae/hunyuanvideo15_vae_fp16.safetensors",
+              "dest": "vae/hunyuanvideo15_vae_fp16.safetensors",
+              "size": 2521292758,
+              "sha256": "e7c3091949c27e2d55ae6d5df917b99dadfebbf308e5a50d0ade0d16c90297ae"
+            }
+          ],
+          "workflow": {
+            "t2v": "workflows/hunyuan15_480p_t2v.json"
+          },
+          "defaults": {
+            "width": 848,
+            "height": 480,
+            "frames": 121,
+            "fps": 24,
+            "steps": 30
+          },
+          "est_seconds_5s_720p_16gb": null
+        }
+      ]
+    },
+    {
+      "id": "hunyuan-video-15-i2v",
+      "name": "HunyuanVideo 1.5 image to video",
+      "maker": "Tencent",
+      "license": "Tencent Hunyuan Community License (not usable in the EU, UK or South Korea)",
+      "description": "8.3B image-to-video model. The 480p step-distilled build needs only 12 steps. No audio.",
+      "modes": [
+        "i2v"
+      ],
+      "audio": false,
+      "backends": [
+        "cuda",
+        "rocm",
+        "xpu"
+      ],
+      "variants": [
+        {
+          "id": "720p-fp8",
+          "label": "720p fp8 CFG-distilled",
+          "min_vram_gb": 12,
+          "rec_vram_gb": 16,
+          "min_ram_gb": 24,
+          "rec_ram_gb": 32,
+          "files": [
+            {
+              "url": "https://huggingface.co/Comfy-Org/Hunyuan-Video-1.5/resolve/main/split_files/diffusion_models/hunyuanvideo1.5_720p_i2v_cfg_distilled_fp8_scaled.safetensors",
+              "dest": "diffusion_models/hunyuanvideo1.5_720p_i2v_cfg_distilled_fp8_scaled.safetensors",
+              "size": 8330399746,
+              "sha256": "ee7680ea04685d72b1030cc00178954e11062ad558f66acce3ffe26454dc29c2"
+            },
+            {
+              "url": "https://huggingface.co/Comfy-Org/Hunyuan-Video-1.5/resolve/main/split_files/clip_vision/sigclip_vision_patch14_384.safetensors",
+              "dest": "clip_vision/sigclip_vision_patch14_384.safetensors",
+              "size": 856505640,
+              "sha256": "1fee501deabac72f0ed17610307d7131e3e9d1e838d0363aa3c2b97a6e03fb33"
+            },
+            {
+              "url": "https://huggingface.co/Comfy-Org/Hunyuan-Video-1.5/resolve/main/split_files/text_encoders/qwen_2.5_vl_7b_fp8_scaled.safetensors",
+              "dest": "text_encoders/qwen_2.5_vl_7b_fp8_scaled.safetensors",
+              "size": 9384670680,
+              "sha256": "cb5636d852a0ea6a9075ab1bef496c0db7aef13c02350571e388aea959c5c0b4"
+            },
+            {
+              "url": "https://huggingface.co/Comfy-Org/Hunyuan-Video-1.5/resolve/main/split_files/text_encoders/byt5_small_glyphxl_fp16.safetensors",
+              "dest": "text_encoders/byt5_small_glyphxl_fp16.safetensors",
+              "size": 438643184,
+              "sha256": "516910bb4c9b225370290e40585d1b0e6c8cd3583690f7eec2f7fb593990fb48"
+            },
+            {
+              "url": "https://huggingface.co/Comfy-Org/Hunyuan-Video-1.5/resolve/main/split_files/vae/hunyuanvideo15_vae_fp16.safetensors",
+              "dest": "vae/hunyuanvideo15_vae_fp16.safetensors",
+              "size": 2521292758,
+              "sha256": "e7c3091949c27e2d55ae6d5df917b99dadfebbf308e5a50d0ade0d16c90297ae"
+            }
+          ],
+          "workflow": {
+            "i2v": "workflows/hunyuan15_720p_i2v.json"
+          },
+          "defaults": {
+            "width": 1280,
+            "height": 720,
+            "frames": 121,
+            "fps": 24,
+            "steps": 30
+          },
+          "est_seconds_5s_720p_16gb": null
+        },
+        {
+          "id": "480p-fp8",
+          "label": "480p fp8 step-distilled",
+          "min_vram_gb": 12,
+          "rec_vram_gb": 16,
+          "min_ram_gb": 24,
+          "rec_ram_gb": 32,
+          "files": [
+            {
+              "url": "https://huggingface.co/Comfy-Org/Hunyuan-Video-1.5/resolve/main/split_files/diffusion_models/hunyuanvideo1.5_480p_i2v_step_distilled_fp8_scaled.safetensors",
+              "dest": "diffusion_models/hunyuanvideo1.5_480p_i2v_step_distilled_fp8_scaled.safetensors",
+              "size": 8335127098,
+              "sha256": "302636263ad01e2659a18b78e96e95f44433b92def7cae1dab29b5105eeb63b1"
+            },
+            {
+              "url": "https://huggingface.co/Comfy-Org/Hunyuan-Video-1.5/resolve/main/split_files/clip_vision/sigclip_vision_patch14_384.safetensors",
+              "dest": "clip_vision/sigclip_vision_patch14_384.safetensors",
+              "size": 856505640,
+              "sha256": "1fee501deabac72f0ed17610307d7131e3e9d1e838d0363aa3c2b97a6e03fb33"
+            },
+            {
+              "url": "https://huggingface.co/Comfy-Org/Hunyuan-Video-1.5/resolve/main/split_files/text_encoders/qwen_2.5_vl_7b_fp8_scaled.safetensors",
+              "dest": "text_encoders/qwen_2.5_vl_7b_fp8_scaled.safetensors",
+              "size": 9384670680,
+              "sha256": "cb5636d852a0ea6a9075ab1bef496c0db7aef13c02350571e388aea959c5c0b4"
+            },
+            {
+              "url": "https://huggingface.co/Comfy-Org/Hunyuan-Video-1.5/resolve/main/split_files/text_encoders/byt5_small_glyphxl_fp16.safetensors",
+              "dest": "text_encoders/byt5_small_glyphxl_fp16.safetensors",
+              "size": 438643184,
+              "sha256": "516910bb4c9b225370290e40585d1b0e6c8cd3583690f7eec2f7fb593990fb48"
+            },
+            {
+              "url": "https://huggingface.co/Comfy-Org/Hunyuan-Video-1.5/resolve/main/split_files/vae/hunyuanvideo15_vae_fp16.safetensors",
+              "dest": "vae/hunyuanvideo15_vae_fp16.safetensors",
+              "size": 2521292758,
+              "sha256": "e7c3091949c27e2d55ae6d5df917b99dadfebbf308e5a50d0ade0d16c90297ae"
+            }
+          ],
+          "workflow": {
+            "i2v": "workflows/hunyuan15_480p_i2v.json"
+          },
+          "defaults": {
+            "width": 848,
+            "height": 480,
+            "frames": 121,
+            "fps": 24,
+            "steps": 12
+          },
+          "est_seconds_5s_720p_16gb": null
+        }
+      ]
+    },
+    {
+      "id": "minimax-h3",
+      "name": "MiniMax H3",
+      "maker": "MiniMax",
+      "license": "MiniMax H3 Community License (commercial use of outputs needs a paid license in the US, EU, UK and Korea; credit required)",
+      "description": "Omni-modal video model with native stereo audio (speech, effects, music). Pruned w6a8 build with the 8-step turbo LoRA. Huge download. Needs ComfyUI 0.38 or newer.",
+      "modes": [
+        "t2v",
+        "i2v"
+      ],
+      "audio": true,
+      "backends": [
+        "cuda"
+      ],
+      "variants": [
+        {
+          "id": "w6a8-turbo",
+          "label": "w6a8 pruned + 8-step turbo LoRA",
+          "min_vram_gb": 16,
+          "rec_vram_gb": 24,
+          "min_ram_gb": 48,
+          "rec_ram_gb": 64,
+          "files": [
+            {
+              "url": "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/diffusion_models/minimax_h3_fl2va_pruned_w6a8.safetensors",
+              "dest": "diffusion_models/minimax_h3_fl2va_pruned_w6a8.safetensors",
+              "size": 15983746636,
+              "sha256": "ac746a2e41628ab25afd44d2b22a7fab8d7e66cd07a01bf89ed9d74b0d3f0c35"
+            },
+            {
+              "url": "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/loras/minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors",
+              "dest": "loras/minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors",
+              "size": 1956193000,
+              "sha256": "2339acdf19bfe123f46b971ea35d367a84adb85de43627e1eceafa5a5b2b111e"
+            },
+            {
+              "url": "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+              "dest": "text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+              "size": 15687142551,
+              "sha256": "35a88d51044231fe332301d7a62aa81e3f2cba62febeb446e2c1e3e0ef76f2c6"
+            },
+            {
+              "url": "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/vae/minimax_h3_video_vae_int8_convrot.safetensors",
+              "dest": "vae/minimax_h3_video_vae_int8_convrot.safetensors",
+              "size": 2811065184,
+              "sha256": "52a2c8c73583c86e4f41cdcce3a6ad0ea562987bc0bf3d60a0cef5f5c8e60c0e"
+            },
+            {
+              "url": "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/vae/minimax_h3_audio_vae_fp32.safetensors",
+              "dest": "vae/minimax_h3_audio_vae_fp32.safetensors",
+              "size": 605254808,
+              "sha256": "8e505d95dd1561d47abd43d4238fd40d9bb1ae9e147ed0a4cba778d76ae4db48"
+            }
+          ],
+          "workflow": {
+            "t2v": "workflows/minimax_h3_t2v.json",
+            "i2v": "workflows/minimax_h3_i2v.json"
+          },
+          "defaults": {
+            "width": 864,
+            "height": 480,
+            "frames": 124,
+            "fps": 24,
+            "steps": 8
+          },
+          "est_seconds_5s_720p_16gb": null
+        }
+      ]
+    }
+  ]
+}
