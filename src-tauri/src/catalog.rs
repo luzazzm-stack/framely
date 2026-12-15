@@ -9,8 +9,8 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 /// Raw catalog on GitHub. The bundled copy is the fallback. Env `FRAMELY_CATALOG_URL` overrides.
-/// NOTE: the real repo owner/name is not decided in SPEC.md; a wrong URL just means "use bundled".
-pub const CATALOG_URL: &str = "https://raw.githubusercontent.com/framely-app/framely/main/catalog/catalog.json";
+/// If the URL cannot be reached, the bundled copy is used.
+pub const CATALOG_URL: &str = "https://raw.githubusercontent.com/luzazzm-stack/framely/main/catalog/catalog.json";
 pub const REMOTE_TIMEOUT: Duration = Duration::from_secs(4);
 
 /// VRAM / RAM reported by Windows is slightly below the marketing size (16 GB RAM shows 15.8).

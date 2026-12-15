@@ -5,7 +5,7 @@ Usage:
   python catalog/validate.py                 offline checks, prints OK or the errors
   python catalog/validate.py --check-urls    also sends an HTTP HEAD to every file URL (needs internet)
 
-Checks: catalog JSON shape (see SPEC.md, Model catalog), workflow files exist and parse, only allowed
+Checks: catalog JSON shape (see docs/SPEC.md, Model catalog), workflow files exist and parse, only allowed
 placeholders, every node class_type is in NODE_ALLOWLIST, no duplicate ids, links point to real nodes,
 every model file a workflow loads is listed in the variant's files.
 """

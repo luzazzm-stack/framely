@@ -1,0 +1,21 @@
+name: Something went wrong
+description: Framely didn't work the way it should
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What did you click, and what went wrong? A screenshot helps a lot.
+    validations:
+      required: true
+  - type: input
+    id: gpu
+    attributes:
+      label: Your graphics card
+      description: Framely shows it at the top of the Models screen. Example: NVIDIA RTX 4060 8 GB
+  - type: textarea
+    id: logs
+    attributes:
+      label: Log files
+      description: Drag the files from %LOCALAPPDATA%\Framely\logs into this box.

@@ -3,3 +3,4 @@ ui/dist/
 src-tauri/target/
 *.part
 
+PROGRESS.md

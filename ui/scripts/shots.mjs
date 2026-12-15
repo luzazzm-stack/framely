@@ -50,10 +50,10 @@ const watch = (page) => {
   watch(page);
   await page.goto(base + '?installed=1#/models');
   await page.locator('article.model-card').nth(7).waitFor();
-  await page.getByRole('article', { name: 'Kandinsky 6.0 Lite' }).getByRole('button', { name: 'Install' }).click();
+  await page.getByRole('article', { name: 'Wan 2.2 A14B Text to Video' }).getByRole('button', { name: 'Install' }).click();
   await page.waitForTimeout(2500);
   console.log('model cards:', await page.locator('article.model-card').count(), 'badges:', await page.locator('.model-card .badge').count());
-  await shot(page, 'models.png', 1260);
+  await shot(page, 'models.png', 1500);
   // Gallery / downloads / settings extras
   await page.goto(base + '?installed=1#/downloads');
   await page.waitForTimeout(400);

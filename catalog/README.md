@@ -1,6 +1,6 @@
 # Framely model catalog
 
-Files: `catalog.json` (shape in `../SPEC.md`), `workflows/*.json` (ComfyUI API format), `validate.py`.
+Files: `catalog.json` (shape in `../docs/SPEC.md`), `workflows/*.json` (ComfyUI API format), `validate.py`.
 
 Check it: `python catalog/validate.py` (offline). `python catalog/validate.py --check-urls` also sends an HTTP HEAD to every file URL.
 
