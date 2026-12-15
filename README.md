@@ -39,10 +39,20 @@ If Windows asks for permission to install "Microsoft Visual C++", click **Yes**.
 
 <br>
 
+## What it looks like
+
 <table>
 <tr>
-<td width="50%"><img src="docs/images/setup.png" alt="First-time setup screen"><br><sub><b>Setup</b> · it does everything for you</sub></td>
+<td width="50%"><img src="docs/images/setup.png" alt="First-time setup screen"><br><sub><b>Setup</b> · gets everything ready for you, once</sub></td>
+<td width="50%"><img src="docs/images/models.png" alt="Models screen"><br><sub><b>Models</b> · shows what runs well on your PC</sub></td>
+</tr>
+<tr>
 <td width="50%"><img src="docs/images/create.png" alt="Create a video screen"><br><sub><b>Create</b> · type an idea, press Generate</sub></td>
+<td width="50%"><img src="docs/images/gallery.png" alt="Gallery screen"><br><sub><b>Gallery</b> · every video you've made</sub></td>
+</tr>
+<tr>
+<td width="50%"><img src="docs/images/downloads.png" alt="Downloads screen"><br><sub><b>Downloads</b> · model downloads and what's installed</sub></td>
+<td width="50%"><img src="docs/images/settings.png" alt="Settings screen"><br><sub><b>Settings</b> · folders and which graphics cards to use</sub></td>
 </tr>
 </table>
 
