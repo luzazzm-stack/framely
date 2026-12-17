@@ -70,7 +70,7 @@ If Windows asks for permission to install "Microsoft Visual C++", click **Yes**.
 
 You don't need to work this out yourself. Framely checks your PC and marks every model **Runs well**, **Runs slowly** or **Won't fit**.
 
-Not enough RAM for a big model, but your models folder is on an SSD? Framely can still run it in **low-memory mode**: it reads the model from the SSD instead of RAM. It is much slower and uses most of your PC's memory and disk while it runs, so close other heavy apps first.
+Not enough RAM for a big model (but at least 16 GB), and your models folder is on an SSD? Framely can still run it in **low-memory mode**: it reads the model from the SSD instead of RAM. It is much slower and uses most of your PC's memory and disk while it runs, so close other heavy apps first.
 
 <details>
 <summary><b>AMD, Intel and laptop graphics</b></summary>

@@ -16,6 +16,8 @@ pub const REMOTE_TIMEOUT: Duration = Duration::from_secs(4);
 /// VRAM / RAM reported by Windows is slightly below the marketing size (16 GB RAM shows 15.8).
 pub const VRAM_TOLERANCE_GB: f64 = 0.1;
 pub const RAM_TOLERANCE_GB: f64 = 0.75;
+/// Low-memory mode needs at least this much RAM (Windows, ComfyUI and the working buffers still need room).
+pub const LOW_MEMORY_MIN_RAM_GB: f64 = 16.0;
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct FileSpec {
@@ -99,7 +101,7 @@ fn rank(f: &str) -> u8 {
 /// Fit of one variant on one machine. Returns ("well"|"slow"|"no", reason, low_memory).
 ///
 /// `models_on_ssd`: the models folder is on an SSD. A variant that fails ONLY on RAM (video memory
-/// is fine) then runs in low-memory mode: fit "slow", `low_memory` true. On a hard disk it stays
+/// is fine, and the PC has at least 16 GB RAM) then runs in low-memory mode: fit "slow", `low_memory` true. On a hard disk it stays
 /// "no", and the reason says an SSD would make it possible.
 pub fn fit_variant(v: &Variant, vram_gb: f64, ram_gb: f64, models_on_ssd: bool) -> (&'static str, String, bool) {
     let vram = vram_gb + VRAM_TOLERANCE_GB;
@@ -112,6 +114,15 @@ pub fn fit_variant(v: &Variant, vram_gb: f64, ram_gb: f64, models_on_ssd: bool) 
         );
     }
     if ram < v.min_ram_gb {
+        let enough_for_low_memory = ram >= LOW_MEMORY_MIN_RAM_GB;
+        if !enough_for_low_memory {
+            // Too little RAM even for low-memory mode: an SSD would not help, so no SSD hint.
+            return (
+                "no",
+                format!("Needs at least {:.0} GB RAM. Your PC has {:.1} GB.", v.min_ram_gb, ram_gb),
+                false,
+            );
+        }
         if models_on_ssd {
             return (
                 "slow",
@@ -579,6 +590,22 @@ mod tests {
         assert!(f.reason.contains("RAM"), "{}", f.reason);
         assert!(f.reason.contains("SSD") && f.reason.contains("low-memory mode"), "{}", f.reason);
         assert_eq!(f.blocker, "ram");
+    }
+
+    #[test]
+    fn low_memory_needs_at_least_16_gb_ram() {
+        let m = big_ram_model(40);
+        let g = gpu(0, 16.0, "cuda", true);
+        // 16 GB PCs report about 15.8: still allowed.
+        let f = fit_model_on_gpu(&m, &g, 15.8, true);
+        assert_eq!((f.fit, f.low_memory), ("slow", true));
+        // 12 GB or 8 GB: stays "no" with the plain RAM reason, even on an SSD, and no SSD hint.
+        for ram in [12.0, 8.0, 15.0] {
+            let f = fit_model_on_gpu(&m, &g, ram, true);
+            assert_eq!((f.fit, f.low_memory, f.blocker), ("no", false, "ram"), "ram {ram}");
+            assert!(f.reason.contains("RAM") && !f.reason.contains("SSD"), "{}", f.reason);
+            assert!(!variant_low_memory(&m.variants[0], &g, ram, true));
+        }
     }
 
     #[test]

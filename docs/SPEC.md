@@ -22,7 +22,7 @@ Framely/
 ## Runtime folders (user PC)
 - `%LOCALAPPDATA%\Framely\engine\` — uv.exe, python, venv, ComfyUI, ffmpeg, engine.json (installed versions).
 - `%LOCALAPPDATA%\Framely\settings.json` — models_dir, output_dir, gpu choice.
-- Models dir (default: `<drive>:\Framely\models`: the SSD with the most free space if it has >= 100 GB free, else the NTFS/ReFS drive with the most free space; user can change). ComfyUI gets it via `--extra-model-paths-config` yaml the app writes.
+- Models dir (default: `<drive>:\Framely\models`: the SSD with the most free space if it has >= 100 GB free, else the NTFS/ReFS drive with the most free space; user can change). When settings.json has no `models_dir`, an existing `<drive>:\Framely\models` that already holds models (a `.framely\installed` record or model files) is kept first; the resolved folder is then saved to settings.json so it never moves by itself. ComfyUI gets it via `--extra-model-paths-config` yaml the app writes.
 - Output dir: `%USERPROFILE%\Videos\Framely`.
 
 ## Hardware detection (Rust, no external tools needed)
@@ -36,7 +36,7 @@ Framely/
 ## Engine install (Rust, resumable, idempotent; each step records done in engine.json)
 1. VC++ runtime check (`C:\Windows\System32\vcruntime140_1.dll`). Missing -> download `https://aka.ms/vs/17/release/vc_redist.x64.exe`, run `/install /quiet /norestart` (UAC prompt is expected, tell user).
 2. uv: download latest `uv-x86_64-pc-windows-msvc.zip` from GitHub releases (astral-sh/uv), extract.
-3. `uv python install 3.12` (UV_PYTHON_INSTALL_DIR inside engine), then `uv python find 3.12` (same dir), resolve the result through the `cpython-3.12-...` junction to the versioned folder (`cpython-3.12.x-...`), and `uv venv --python <that python.exe>`. The venv `home` is then a real folder, so it also starts from sessions that cannot follow junctions (SSH, WMI).
+3. `uv python install 3.12` (UV_PYTHON_INSTALL_DIR inside engine), then `uv python find --managed-python --no-project 3.12` (same dir, `VIRTUAL_ENV` and `CONDA_PREFIX` removed from uv's environment), resolve the result through the `cpython-3.12-...` junction to the versioned folder (`cpython-3.12.x-...`), and `uv venv --python <that python.exe>`. The resolved path must be inside the engine's own `python` folder, else setup stops with an error. The venv `home` is then a real folder, so it also starts from sessions that cannot follow junctions (SSH, WMI).
 4. PyTorch by backend:
    - cuda: `uv pip install torch torchvision torchaudio --index-url <index>` with `<index>` = `https://download.pytorch.org/whl/cu130` when the NVIDIA driver major version is >= 580, else `.../cu128` (unknown driver = cu128). The index is part of the `torch` note in engine.json, so an engine installed with cu128 gets torch reinstalled from cu130 on the next setup run once the driver qualifies (`--reinstall-package` forces the swap).
    - rocm: AMD Windows wheels (per ComfyUI docs: AMD multi-arch PyTorch packages; exact index decided at implementation from rocm.docs.amd.com; keep as config string in engine config)
@@ -52,7 +52,7 @@ Engine step 8 and normal runs use no other special flags. Low-memory mode adds f
 ## Engine run
 - One ComfyUI process per selected GPU: `python main.py --listen 127.0.0.1 --port <free port> --extra-model-paths-config <yaml> --output-directory <tmp>`; env `CUDA_VISIBLE_DEVICES=<index>` (cuda) / `HIP_VISIBLE_DEVICES` (rocm) / `ZE_AFFINITY_MASK` (xpu). Windows: CREATE_NO_WINDOW, kill whole process tree on app exit (Job Object).
 - Logs to `%LOCALAPPDATA%\Framely\logs\engine-<gpu>.log`.
-- **Low-memory mode:** for a job whose variant is `low_memory` on that GPU (see Fit below), that GPU's ComfyUI runs with the extra flags `--fast-disk --cache-none --disable-pinned-memory` (read the model from the SSD, no cache, no pinned RAM). `generate` restarts the GPU's engine if it runs in the other mode, and waits until it is ready; normal jobs get the normal flags back. It refuses (clear message) to switch mode while a video is running on that GPU. Proven on a 32 GB PC with MiniMax H3 (needs 48 GB): peak RAM 7.5 GB, peak VRAM 15.3 GB, 12 min for 2.3 s at 480p.
+- **Low-memory mode:** for a job whose variant is `low_memory` on that GPU (see Fit below), that GPU's ComfyUI runs with the extra flags `--fast-disk --cache-none --disable-pinned-memory` (read the model from the SSD, no cache, no pinned RAM). `generate` restarts the GPU's engine if it runs in the other mode, and waits until it is ready; normal jobs get the normal flags back. It refuses (clear message) to switch mode while a video is running on that GPU. Order inside `generate`: (1) validate the job and load the workflow, (2) check the GPU is allowed (`engine_gpus`: supported, selected, installed backend), (3) take the per-GPU reservation (held until the job is registered), (4) switch mode. A bad job never restarts an engine. While the engine is switching, a placeholder entry keeps `start_engines` from starting a second engine on that GPU. Proven on a 32 GB PC with MiniMax H3 (needs 48 GB): peak RAM 7.5 GB, peak VRAM 15.3 GB, 12 min for 2.3 s at 480p.
 
 ## Model catalog (`catalog/catalog.json`)
 ```json
@@ -68,7 +68,7 @@ Engine step 8 and normal runs use no other special flags. Low-memory mode adds f
      "est_seconds_5s_720p_16gb": 234 } ] } ] }
 ```
 Fit per GPU: **well** if vram >= rec_vram and ram >= rec_ram; **slow** if vram >= min_vram and ram >= min_ram; else **no** (with reason). Pick the best variant that fits (highest quality first).
-**Low-memory mode:** a variant that fails ONLY on RAM (video memory is fine) is **slow** with `low_memory: true` when the models folder is on an SSD (reason: "Runs in low-memory mode: reads the model from your SSD instead of RAM. Slower."). On a hard disk it stays **no**, and the reason says to move the models folder to an SSD. A normal slow variant is preferred over a low-memory one. The UI shows an amber warning on the model card and in Create, and asks for one confirm click before Generate.
+**Low-memory mode:** a variant that fails ONLY on RAM (video memory is fine) is **slow** with `low_memory: true` when the models folder is on an SSD and the PC has at least 16 GB RAM (below that it stays **no** with the plain RAM reason) (reason: "Runs in low-memory mode: reads the model from your SSD instead of RAM. Slower."). On a hard disk it stays **no**, and the reason says to move the models folder to an SSD. A normal slow variant is preferred over a low-memory one. The UI shows an amber warning on the model card and in Create, and asks for one confirm click before Generate.
 When no variant fits, `download_gb` is the size of the lightest variant (never 0). `blocker` ("ram" | "vram" | "other") says why a model is **no**; the disabled button on the card reads "Needs more RAM", "Needs a bigger GPU" or "Won't run on this PC" from it.
 Workflow templates use placeholders replaced by the app: `{{PROMPT}}`, `{{NEG_PROMPT}}`, `{{WIDTH}}`, `{{HEIGHT}}`, `{{FRAMES}}`, `{{FPS}}`, `{{STEPS}}`, `{{SEED}}`, `{{IMAGE}}` (uploaded filename), `{{OUT_PREFIX}}`. Values replace the whole JSON string `"{{X}}"` (numbers become numbers).
 

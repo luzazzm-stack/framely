@@ -138,6 +138,18 @@ pub fn plan_from_gpus(gpus: &[Gpu], selected: &[u32]) -> Result<Plan, String> {
     Ok(Plan { backend, gfx, torch })
 }
 
+/// The GPUs that may run an engine: supported, among the selected ones (none selected = all supported),
+/// and of the backend the engine was installed for (one PyTorch build per install).
+/// Used by `start_engines` and by `generate`, so both apply the same rules.
+pub fn engine_gpus(gpus: &[Gpu], selected: &[u32], backend: &str) -> Vec<Gpu> {
+    let mut chosen: Vec<Gpu> = gpus.iter().filter(|g| g.supported && selected.contains(&g.index)).cloned().collect();
+    if chosen.is_empty() {
+        chosen = gpus.iter().filter(|g| g.supported).cloned().collect();
+    }
+    chosen.retain(|g| g.backend == backend);
+    chosen
+}
+
 // ---------------------------------------------------------------- paths
 
 pub fn uv_exe(dir: &Path) -> PathBuf {
@@ -362,6 +374,9 @@ impl Ctx {
             .env("UV_HTTP_TIMEOUT", "300")
             .env("UV_NO_PROGRESS", "1")
             .env("NO_COLOR", "1")
+            // The user's own Python environments must never leak into the engine.
+            .env_remove("VIRTUAL_ENV")
+            .env_remove("CONDA_PREFIX")
             .current_dir(&self.dir);
         c
     }
@@ -565,6 +580,14 @@ pub fn resolve_real_path(p: &Path) -> PathBuf {
     }
 }
 
+/// Is `p` inside `root`? Both are resolved first (junctions, `..`, `\\?\` prefix, letter case).
+pub fn path_is_under(p: &Path, root: &Path) -> bool {
+    let norm = |x: &Path| resolve_real_path(x).to_string_lossy().replace('/', "\\").to_lowercase();
+    let (p, root) = (norm(p), norm(root));
+    let root = root.trim_end_matches('\\');
+    p.len() > root.len() && p.starts_with(root) && p.as_bytes()[root.len()] == b'\\'
+}
+
 /// 3. Private Python + venv.
 async fn step_python(ctx: &Ctx) -> Result<()> {
     let py = ctx.plan.torch.python.clone();
@@ -572,16 +595,29 @@ async fn step_python(ctx: &Ctx) -> Result<()> {
     c.args(["python", "install", &py]);
     run_logged(ctx, "python", c, &format!("Installing Python {py}")).await?;
     // Find the interpreter uv installed (same install dir) and use its real folder for the venv.
+    // --managed-python / --no-project: never pick the user's own Python or a project .venv.
     let mut find = ctx.uv_cmd();
-    find.args(["python", "find", &py]).stdout(Stdio::piped()).stderr(Stdio::null()).stdin(Stdio::null());
+    find.args(["python", "find", "--managed-python", "--no-project", &py])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .stdin(Stdio::null());
     let out = find.output().await.context("Could not start uv to find Python")?;
     let found = String::from_utf8_lossy(&out.stdout).lines().next().unwrap_or("").trim().to_string();
-    let target = if out.status.success() && !found.is_empty() {
-        let real = resolve_real_path(Path::new(&found));
-        if real.is_file() { real.to_string_lossy().to_string() } else { py.clone() }
-    } else {
-        py.clone()
-    };
+    if !out.status.success() || found.is_empty() {
+        bail!(
+            "uv could not find the Python it just installed.\n{}",
+            short(&String::from_utf8_lossy(&out.stderr), 400)
+        );
+    }
+    let real = resolve_real_path(Path::new(&found));
+    let install_dir = ctx.dir.join("python");
+    if !real.is_file() || !path_is_under(&real, &install_dir) {
+        bail!(
+            "uv found a Python outside Framely's own folder ({found}). Framely only uses the Python it installs itself in {}.",
+            install_dir.display()
+        );
+    }
+    let target = real.to_string_lossy().to_string();
     let mut c = ctx.uv_cmd();
     c.args(["venv", "--clear", "--python", &target]).arg(venv_dir(&ctx.dir));
     run_logged(ctx, "python", c, "Creating the Python environment").await
@@ -701,6 +737,23 @@ mod tests {
     }
 
     #[test]
+    fn engine_gpus_applies_support_selection_and_backend() {
+        let gpus = vec![gpu(0, "cuda", true), gpu(1, "cuda", true), gpu(2, "unsupported", false), gpu(3, "rocm", true)];
+        let idx = |v: Vec<Gpu>| v.iter().map(|g| g.index).collect::<Vec<_>>();
+        // only the selected ones
+        assert_eq!(idx(engine_gpus(&gpus, &[1], "cuda")), vec![1]);
+        // an unsupported GPU is never allowed, even when selected
+        assert_eq!(idx(engine_gpus(&gpus, &[2], "cuda")), vec![0, 1]);
+        // nothing selected = every supported GPU of the backend
+        assert_eq!(idx(engine_gpus(&gpus, &[], "cuda")), vec![0, 1]);
+        // other backend than the installed engine is dropped
+        assert_eq!(idx(engine_gpus(&gpus, &[0, 3], "cuda")), vec![0]);
+        assert!(engine_gpus(&gpus, &[3], "cuda").is_empty());
+        // a GPU index that does not exist is not in the list
+        assert!(!idx(engine_gpus(&gpus, &[9], "cuda")).contains(&9));
+    }
+
+    #[test]
     fn cuda_index_follows_driver_version() {
         assert_eq!(cuda_index_for_driver("616.56"), "https://download.pytorch.org/whl/cu130");
         assert_eq!(cuda_index_for_driver("580.00"), "https://download.pytorch.org/whl/cu130");
@@ -743,6 +796,30 @@ mod tests {
         assert!(expected_note("torch", &new).contains("cu130"));
         // the selftest note is unchanged by the index, so it is re-run only because torch re-ran (later step)
         assert_eq!(expected_note("python", &old), expected_note("python", &new));
+    }
+
+    #[test]
+    fn python_must_live_inside_the_engine_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("python");
+        let inside = root.join("cpython-3.12.16-windows-x86_64-none").join("python.exe");
+        std::fs::create_dir_all(inside.parent().unwrap()).unwrap();
+        std::fs::write(&inside, b"x").unwrap();
+        let outside = dir.path().join("conda").join("python.exe");
+        std::fs::create_dir_all(outside.parent().unwrap()).unwrap();
+        std::fs::write(&outside, b"x").unwrap();
+        assert!(path_is_under(&inside, &root));
+        assert!(!path_is_under(&outside, &root));
+        // a sibling folder with the same name start is not "under"
+        let sibling = dir.path().join("python-other").join("python.exe");
+        std::fs::create_dir_all(sibling.parent().unwrap()).unwrap();
+        std::fs::write(&sibling, b"x").unwrap();
+        assert!(!path_is_under(&sibling, &root));
+        // the root itself is not under itself
+        assert!(!path_is_under(&root, &root));
+        // `..` tricks are resolved
+        let tricky = root.join("..").join("conda").join("python.exe");
+        assert!(!path_is_under(&tricky, &root));
     }
 
     #[test]

@@ -328,7 +328,9 @@ impl Runner {
 
     fn has_engine(&self, gpu_index: u32, low_memory: bool) -> bool {
         let e = self.engines.lock().unwrap();
-        e.get(&gpu_index).map(|x| x.low_memory == low_memory && x.state != "error").unwrap_or(false)
+        e.get(&gpu_index)
+            .map(|x| x.low_memory == low_memory && x.state != "error" && x.state != "switching")
+            .unwrap_or(false)
     }
 
     /// Start one ComfyUI per GPU in `gpus` (normal mode). Emits `engine-state` events.
@@ -337,7 +339,8 @@ impl Runner {
             return Err("No GPU selected. Pick at least one supported GPU in Settings.".into());
         }
         for g in gpus {
-            if self.engines.lock().unwrap().contains_key(&g.index) {
+            // Also skips a GPU whose engine is being switched (placeholder entry).
+            if self.has_entry(g.index) {
                 continue;
             }
             self.start_one(app, g, models_dir, false)?;
@@ -370,13 +373,23 @@ impl Runner {
         Ok(())
     }
 
+    fn has_entry(&self, gpu_index: u32) -> bool {
+        self.engines.lock().unwrap().contains_key(&gpu_index)
+    }
+
     /// Make sure this GPU's engine runs in the mode the next job needs, and is ready.
     /// Wrong mode (or failed) = stop it and start it again with / without the low-memory flags.
-    /// The caller must make sure no job is running on this GPU.
+    /// The caller must hold the GPU's reservation (`JobManager::lock_gpu`) and have made sure no job
+    /// is running on this GPU. The caller must also have checked that this GPU may run the engine
+    /// (`engine::engine_gpus`).
     pub async fn ensure_mode(&self, app: &AppHandle, g: &Gpu, models_dir: &str, low_memory: bool) -> Result<(), String> {
         if !self.has_engine(g.index, low_memory) {
-            self.stop_gpu(app, g.index).await;
-            self.start_one(app, g, models_dir, low_memory)?;
+            self.stop_gpu(app, g.index, low_memory).await;
+            if let Err(e) = self.start_one(app, g, models_dir, low_memory) {
+                // Drop the placeholder, or this GPU could never start again.
+                self.engines.lock().unwrap().remove(&g.index);
+                return Err(e);
+            }
         }
         let start = Instant::now();
         loop {
@@ -400,17 +413,32 @@ impl Runner {
         }
     }
 
-    /// Stop one GPU's engine (whole process tree) and forget it.
-    async fn stop_gpu(&self, app: &AppHandle, gpu_index: u32) {
-        let old = self.engines.lock().unwrap().remove(&gpu_index);
-        if let Some(mut e) = old {
-            if let Some(tx) = e.stop.take() {
+    /// Swap this GPU's entry for a "switching" placeholder in ONE step (under the lock) and hand back
+    /// the old engine's stop signal, pid and port. While the placeholder is there, `start` and
+    /// `start_engines` see an entry and leave the GPU alone.
+    fn begin_switch(&self, gpu_index: u32, new_low_memory: bool) -> Option<(Option<oneshot::Sender<()>>, Option<u32>, u16)> {
+        let mut map = self.engines.lock().unwrap();
+        let placeholder = Entry {
+            state: "switching".into(),
+            port: 0,
+            stop: None,
+            pid: None,
+            low_memory: new_low_memory,
+        };
+        map.insert(gpu_index, placeholder).map(|mut old| (old.stop.take(), old.pid, old.port))
+    }
+
+    /// Stop one GPU's engine (whole process tree). The GPU stays reserved by a placeholder entry
+    /// until `start_one` replaces it.
+    async fn stop_gpu(&self, app: &AppHandle, gpu_index: u32, new_low_memory: bool) {
+        if let Some((tx, pid, port)) = self.begin_switch(gpu_index, new_low_memory) {
+            if let Some(tx) = tx {
                 let _ = tx.send(());
             }
-            if let Some(pid) = e.pid {
+            if let Some(pid) = pid {
                 kill_tree(pid).await;
             }
-            emit_state(app, gpu_index, "stopped", e.port, None);
+            emit_state(app, gpu_index, "stopped", port, None);
             // Give Windows a moment to give the video memory back.
             tokio::time::sleep(Duration::from_millis(1500)).await;
         }
@@ -529,6 +557,40 @@ mod tests {
         }
         assert!(!low.iter().any(|s| s.contains("disable-dynamic-vram")));
         assert!(low.windows(2).any(|w| w[0] == "--port" && w[1] == "1"));
+    }
+
+    fn fake_entry(low_memory: bool, state: &str, port: u16) -> Entry {
+        Entry { state: state.into(), port, stop: None, pid: Some(4242), low_memory }
+    }
+
+    #[test]
+    fn switching_keeps_the_gpu_reserved_so_start_engines_cannot_double_start() {
+        let r = Runner::new();
+        assert!(!r.has_entry(0));
+        assert!(r.begin_switch(0, true).is_none());
+        // Placeholder: `start` would skip this GPU, and it is neither ready nor in a usable mode.
+        assert!(r.has_entry(0));
+        assert_eq!(r.ready_port(0), None);
+        assert!(!r.is_mode(0, true));
+        assert!(!r.is_mode(0, false));
+        // An old engine: its pid, port and stop signal are handed back and the entry is replaced at once.
+        r.engines.lock().unwrap().insert(1, fake_entry(false, "ready", 8190));
+        assert!(r.is_mode(1, false) && !r.is_mode(1, true));
+        let (tx, pid, port) = r.begin_switch(1, true).unwrap();
+        assert!(tx.is_none());
+        assert_eq!((pid, port), (Some(4242), 8190));
+        assert!(r.has_entry(1), "no gap between stop and start");
+        assert_eq!(r.ready_port(1), None);
+        // The failed-start cleanup path removes the placeholder, and then the GPU can start again.
+        r.engines.lock().unwrap().remove(&1);
+        assert!(!r.has_entry(1));
+    }
+
+    #[test]
+    fn failed_engine_is_not_in_any_mode() {
+        let r = Runner::new();
+        r.engines.lock().unwrap().insert(0, fake_entry(true, "error", 1));
+        assert!(!r.is_mode(0, true));
     }
 
     #[test]

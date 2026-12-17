@@ -231,6 +231,8 @@ struct Handle {
 #[derive(Default)]
 pub struct JobManager {
     jobs: Mutex<HashMap<String, Handle>>,
+    /// One lock per GPU: held while a job is checked, the engine mode is switched and the job is registered.
+    gpu_locks: Mutex<HashMap<u32, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 struct RunCtx {
@@ -247,6 +249,13 @@ impl JobManager {
         Self::default()
     }
 
+    /// Reserve a GPU for starting a job. Hold the guard from the engine-mode check until `start` has
+    /// registered the job, so two `generate` calls cannot switch the same GPU's engine at once.
+    pub async fn lock_gpu(&self, gpu_index: u32) -> tokio::sync::OwnedMutexGuard<()> {
+        let m = self.gpu_locks.lock().unwrap().entry(gpu_index).or_default().clone();
+        m.lock_owned().await
+    }
+
     /// Is a video being made on this GPU right now?
     pub fn running_on(&self, gpu_index: u32) -> bool {
         self.jobs.lock().unwrap().values().any(|h| h.gpu_index == gpu_index)
@@ -260,44 +269,21 @@ impl JobManager {
         Ok(())
     }
 
-    /// Validate and queue a job. Returns the job id; progress comes as events.
+    /// Queue a job that `prepare_job` already accepted. Returns the job id; progress comes as events.
     pub async fn start(
         self: &Arc<Self>,
         app: AppHandle,
         client: reqwest::Client,
         runner: &Runner,
         model: Model,
-        variant: Variant,
         settings: Settings,
         job: Job,
+        prepared: Prepared,
     ) -> Result<String, String> {
-        if job.width == 0 || job.height == 0 || job.frames == 0 || job.fps == 0 || job.steps == 0 {
-            return Err("Width, height, frames, fps and steps must be above zero.".into());
-        }
-        if job.prompt.trim().is_empty() {
-            return Err("Write a prompt first.".into());
-        }
-        if !model.modes.iter().any(|m| *m == job.mode) {
-            return Err(format!("{} does not support {} mode.", model.name, job.mode));
-        }
-        let wf_rel = variant
-            .workflow
-            .get(&job.mode)
-            .ok_or_else(|| format!("No workflow for {} in this version.", job.mode))?
-            .clone();
         let port = runner.ready_port(job.gpu_index).ok_or_else(|| {
             format!("The engine for GPU {} is not ready. Start the engines first.", job.gpu_index)
         })?;
-        let image_path = if job.mode == "i2v" {
-            let p = job.image_path.clone().filter(|p| !p.is_empty()).ok_or("Pick a photo for image-to-video.")?;
-            if !Path::new(&p).is_file() {
-                return Err(format!("Photo not found: {p}"));
-            }
-            Some(p)
-        } else {
-            None
-        };
-        let template = catalog::load_workflow(&client, &wf_rel).await?;
+        let Prepared { template, image_path } = prepared;
 
         let job_id = util::random_id();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -328,6 +314,48 @@ impl JobManager {
         });
         Ok(job_id)
     }
+}
+
+/// A job that passed every check that does not need the engine.
+pub struct Prepared {
+    pub template: Value,
+    pub image_path: Option<String>,
+}
+
+/// Checks that need no engine: sizes, prompt, mode, workflow name, photo. Returns (workflow path, photo).
+/// Run this BEFORE touching the engine, so a bad job never restarts a ready engine.
+pub fn validate_job(model: &Model, variant: &Variant, job: &Job) -> Result<(String, Option<String>), String> {
+    if job.width == 0 || job.height == 0 || job.frames == 0 || job.fps == 0 || job.steps == 0 {
+        return Err("Width, height, frames, fps and steps must be above zero.".into());
+    }
+    if job.prompt.trim().is_empty() {
+        return Err("Write a prompt first.".into());
+    }
+    if !model.modes.iter().any(|m| *m == job.mode) {
+        return Err(format!("{} does not support {} mode.", model.name, job.mode));
+    }
+    let wf_rel = variant
+        .workflow
+        .get(&job.mode)
+        .ok_or_else(|| format!("No workflow for {} in this version.", job.mode))?
+        .clone();
+    let image_path = if job.mode == "i2v" {
+        let p = job.image_path.clone().filter(|p| !p.is_empty()).ok_or("Pick a photo for image-to-video.")?;
+        if !Path::new(&p).is_file() {
+            return Err(format!("Photo not found: {p}"));
+        }
+        Some(p)
+    } else {
+        None
+    };
+    Ok((wf_rel, image_path))
+}
+
+/// `validate_job` plus loading the workflow template.
+pub async fn prepare_job(client: &reqwest::Client, model: &Model, variant: &Variant, job: &Job) -> Result<Prepared, String> {
+    let (wf_rel, image_path) = validate_job(model, variant, job)?;
+    let template = catalog::load_workflow(client, &wf_rel).await?;
+    Ok(Prepared { template, image_path })
 }
 
 // ---------------------------------------------------------------- the run
@@ -659,6 +687,80 @@ mod tests {
             seed: Some(42),
             gpu_index: 0,
         }
+    }
+
+    fn model_with(workflow_modes: &[&str]) -> (Model, Variant) {
+        let variant = Variant {
+            id: "v".into(),
+            label: "v".into(),
+            min_vram_gb: 0.0,
+            rec_vram_gb: 0.0,
+            min_ram_gb: 0.0,
+            rec_ram_gb: 0.0,
+            files: vec![],
+            workflow: workflow_modes.iter().map(|m| (m.to_string(), format!("workflows/{m}.json"))).collect(),
+            defaults: Value::Null,
+            extra: Default::default(),
+        };
+        let model = Model {
+            id: "wan22-ti2v-5b".into(),
+            name: "Wan".into(),
+            modes: vec!["t2v".into(), "i2v".into()],
+            backends: vec!["cuda".into()],
+            variants: vec![variant.clone()],
+            extra: Default::default(),
+        };
+        (model, variant)
+    }
+
+    #[test]
+    fn bad_jobs_are_rejected_before_the_engine_is_touched() {
+        let (m, v) = model_with(&["t2v", "i2v"]);
+        let mut j = job();
+        j.mode = "t2v".into();
+        assert_eq!(validate_job(&m, &v, &j).unwrap(), ("workflows/t2v.json".to_string(), None));
+        let mut bad = j.clone();
+        bad.prompt = "   ".into();
+        assert!(validate_job(&m, &v, &bad).unwrap_err().contains("prompt"));
+        let mut bad = j.clone();
+        bad.width = 0;
+        assert!(validate_job(&m, &v, &bad).unwrap_err().contains("above zero"));
+        let mut bad = j.clone();
+        bad.mode = "v2v".into();
+        assert!(validate_job(&m, &v, &bad).unwrap_err().contains("does not support"));
+        // i2v without a photo, and with a photo that is not there
+        let mut bad = j.clone();
+        bad.mode = "i2v".into();
+        assert!(validate_job(&m, &v, &bad).unwrap_err().contains("photo"));
+        bad.image_path = Some("C:\\definitely\\missing.png".into());
+        assert!(validate_job(&m, &v, &bad).unwrap_err().contains("not found"));
+        // a variant with no workflow for the mode
+        let (m2, v2) = model_with(&["i2v"]);
+        assert!(validate_job(&m2, &v2, &j).unwrap_err().contains("No workflow"));
+        // a real photo passes
+        let dir = tempfile::tempdir().unwrap();
+        let img = dir.path().join("a.png");
+        std::fs::write(&img, b"x").unwrap();
+        let mut ok = j.clone();
+        ok.mode = "i2v".into();
+        ok.image_path = Some(img.to_string_lossy().to_string());
+        let (wf, image) = validate_job(&m, &v, &ok).unwrap();
+        assert_eq!(wf, "workflows/i2v.json");
+        assert_eq!(image.as_deref(), Some(img.to_string_lossy().as_ref()));
+    }
+
+    #[tokio::test]
+    async fn one_gpu_is_reserved_by_one_start_at_a_time() {
+        let jm = Arc::new(JobManager::new());
+        let first = jm.lock_gpu(0).await;
+        // another GPU is independent
+        drop(jm.lock_gpu(1).await);
+        let jm2 = jm.clone();
+        let second = tokio::spawn(async move { drop(jm2.lock_gpu(0).await) });
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(!second.is_finished(), "second start must wait while GPU 0 is reserved");
+        drop(first);
+        tokio::time::timeout(Duration::from_secs(2), second).await.unwrap().unwrap();
     }
 
     #[test]

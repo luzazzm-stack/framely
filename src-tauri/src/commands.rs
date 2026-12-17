@@ -5,7 +5,7 @@ use crate::downloads::{self, DownloadManager};
 use crate::engine::{self, EngineManager, EngineStatus};
 use crate::gallery::{self, GalleryItem};
 use crate::hardware::{self, Hardware};
-use crate::jobs::{Job, JobManager};
+use crate::jobs::{self, Job, JobManager};
 use crate::runner::Runner;
 use crate::settings::{self, Settings};
 use serde_json::Value;
@@ -152,17 +152,7 @@ pub async fn start_engines(app: AppHandle, state: State<'_, AppState>) -> Result
     if !status.installed {
         return Err("The engine is not installed yet. Finish the setup first.".into());
     }
-    let mut chosen: Vec<_> = hw
-        .gpus
-        .iter()
-        .filter(|g| g.supported && s.gpu_indices.contains(&g.index))
-        .cloned()
-        .collect();
-    if chosen.is_empty() {
-        chosen = hw.gpus.iter().filter(|g| g.supported).cloned().collect();
-    }
-    // One PyTorch build per install: only GPUs of the installed backend can run.
-    chosen.retain(|g| g.backend == plan.backend);
+    let chosen = engine::engine_gpus(&hw.gpus, &s.gpu_indices, &plan.backend);
     state.runner.start(&app, &chosen, &s.models_dir)
 }
 
@@ -192,17 +182,26 @@ pub async fn generate(app: AppHandle, state: State<'_, AppState>, job: Job) -> R
         .find(|v| v.id == installed)
         .cloned()
         .ok_or_else(|| "The downloaded version is no longer in the catalog. Download it again.".to_string())?;
+    // 1. Everything that needs no engine is checked first: a bad job must never restart a ready engine.
+    let prepared = jobs::prepare_job(&state.client, &model, &variant, &job).await?;
+    // 2. This GPU must be allowed to run the engine (same rules as start_engines).
+    let plan = engine::plan_from_gpus(&hw.gpus, &s.gpu_indices)?;
+    if !state.engine.status(&settings::engine_dir(), Ok(&plan)).installed {
+        return Err("The engine is not installed yet. Finish the setup first.".into());
+    }
+    let gpu = engine::engine_gpus(&hw.gpus, &s.gpu_indices, &plan.backend)
+        .into_iter()
+        .find(|g| g.index == job.gpu_index)
+        .ok_or_else(|| {
+            format!("GPU {} cannot be used. Pick a supported GPU that is selected in Settings.", job.gpu_index + 1)
+        })?;
+    // 3. Reserve the GPU until the job is registered, so two starts cannot switch its engine at once.
+    let _gpu_guard = state.jobs.lock_gpu(gpu.index).await;
     // Low-memory mode: the model needs more RAM than the PC has, but the models folder is on an SSD.
     // Then this GPU's engine must run with the low-memory flags (and without them for normal models).
-    let gpu = hw
-        .gpus
-        .iter()
-        .find(|g| g.index == job.gpu_index)
-        .cloned()
-        .ok_or_else(|| format!("GPU {} was not found.", job.gpu_index))?;
     let ssd = hardware::path_on_ssd(&hw.disks, &models_dir);
     let low_memory = catalog::variant_low_memory(&variant, &gpu, hw.ram_gb, ssd);
-    if !state.runner.is_mode(job.gpu_index, low_memory) && state.jobs.running_on(job.gpu_index) {
+    if !state.runner.is_mode(gpu.index, low_memory) && state.jobs.running_on(gpu.index) {
         return Err(
             "A video is still being made on this GPU. This one needs the engine in a different mode, so wait until the first one is done."
                 .into(),
@@ -211,7 +210,7 @@ pub async fn generate(app: AppHandle, state: State<'_, AppState>, job: Job) -> R
     state.runner.ensure_mode(&app, &gpu, &s.models_dir, low_memory).await?;
     state
         .jobs
-        .start(app, state.client.clone(), &state.runner, model, variant, s, job)
+        .start(app, state.client.clone(), &state.runner, model, s, job, prepared)
         .await
 }
 
