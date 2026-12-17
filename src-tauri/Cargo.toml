@@ -1,6 +1,6 @@
 [package]
 name = "framely"
-version = "0.1.0"
+version = "0.1.1"
 description = "Framely - local AI video generation"
 edition = "2021"
 rust-version = "1.77"
@@ -40,6 +40,8 @@ features = [
   "Win32_Security",
   "Win32_System_Console",
   "Win32_Storage_FileSystem",
+  "Win32_System_IO",
+  "Win32_System_Ioctl",
   "Win32_System_JobObjects",
   "Win32_System_SystemInformation",
   "Win32_System_Threading",

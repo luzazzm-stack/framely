@@ -82,8 +82,13 @@ pub async fn kill_tree(pid: u32) {
 
 // ---------------------------------------------------------------- command line + env
 
+/// Extra ComfyUI flags for low-memory mode (models bigger than RAM, models folder on an SSD):
+/// read the model from disk instead of RAM, keep no cache, no pinned memory.
+/// Proven on a 32 GB PC running a model that needs 48 GB: peak RAM 7.5 GB.
+pub const LOW_MEMORY_ARGS: [&str; 3] = ["--fast-disk", "--cache-none", "--disable-pinned-memory"];
+
 /// ComfyUI arguments. NEVER pass `--disable-dynamic-vram` (caused RAM blowups before).
-pub fn build_args(port: u16, yaml: Option<&Path>, out_dir: &Path, cpu: bool) -> Vec<String> {
+pub fn build_args(port: u16, yaml: Option<&Path>, out_dir: &Path, cpu: bool, low_memory: bool) -> Vec<String> {
     let mut a: Vec<String> = vec![
         "main.py".into(),
         "--listen".into(),
@@ -100,6 +105,9 @@ pub fn build_args(port: u16, yaml: Option<&Path>, out_dir: &Path, cpu: bool) -> 
     }
     if cpu {
         a.push("--cpu".into());
+    }
+    if low_memory {
+        a.extend(LOW_MEMORY_ARGS.iter().map(|s| s.to_string()));
     }
     a
 }
@@ -177,6 +185,7 @@ pub fn spawn_comfy(
     yaml: Option<&Path>,
     out_dir: &Path,
     cpu: bool,
+    low_memory: bool,
     env: &[(String, String)],
     log_path: &Path,
 ) -> Result<Child, String> {
@@ -189,7 +198,7 @@ pub fn spawn_comfy(
     let log = std::fs::File::create(log_path).map_err(|e| format!("cannot write log: {e}"))?;
     let log2 = log.try_clone().map_err(|e| e.to_string())?;
     let mut cmd = hidden_command(py);
-    cmd.args(build_args(port, yaml, out_dir, cpu))
+    cmd.args(build_args(port, yaml, out_dir, cpu, low_memory))
         .current_dir(comfy_dir(engine_dir))
         .env("PYTHONUNBUFFERED", "1")
         .env("PYTHONUTF8", "1")
@@ -249,7 +258,7 @@ pub async fn self_test(
     let port = free_port()?;
     let log = settings::logs_dir().join("engine-selftest.log");
     let out = settings::tmp_dir().join("selftest");
-    let mut child = spawn_comfy(engine_dir, port, None, &out, true, &[], &log).map_err(anyhow::Error::msg)?;
+    let mut child = spawn_comfy(engine_dir, port, None, &out, true, false, &[], &log).map_err(anyhow::Error::msg)?;
     let pid = child.id();
     on_detail("Waiting for ComfyUI to start...".into());
     let res = wait_ready(port, SELFTEST_TIMEOUT, || matches!(child.try_wait(), Ok(None))).await;
@@ -275,6 +284,8 @@ struct Entry {
     port: u16,
     stop: Option<oneshot::Sender<()>>,
     pid: Option<u32>,
+    /// Started with the low-memory flags.
+    low_memory: bool,
 }
 
 #[derive(Default, Clone)]
@@ -310,48 +321,114 @@ impl Runner {
             .collect()
     }
 
-    /// Start one ComfyUI per GPU in `gpus`. Emits `engine-state` events.
+    /// Is the engine for this GPU running (or starting) in this mode, and not failed?
+    pub fn is_mode(&self, gpu_index: u32, low_memory: bool) -> bool {
+        self.has_engine(gpu_index, low_memory)
+    }
+
+    fn has_engine(&self, gpu_index: u32, low_memory: bool) -> bool {
+        let e = self.engines.lock().unwrap();
+        e.get(&gpu_index).map(|x| x.low_memory == low_memory && x.state != "error").unwrap_or(false)
+    }
+
+    /// Start one ComfyUI per GPU in `gpus` (normal mode). Emits `engine-state` events.
     pub fn start(&self, app: &AppHandle, gpus: &[Gpu], models_dir: &str) -> Result<(), String> {
         if gpus.is_empty() {
             return Err("No GPU selected. Pick at least one supported GPU in Settings.".into());
         }
-        let engine_dir = settings::engine_dir();
-        let yaml = write_extra_model_paths(models_dir).map_err(|e| format!("cannot write model paths: {e}"))?;
         for g in gpus {
             if self.engines.lock().unwrap().contains_key(&g.index) {
                 continue;
             }
-            let port = free_port().map_err(|e| e.to_string())?;
-            let cpu = g.backend == "cpu";
-            let env = device_env(&g.backend, g.device_index);
-            let log = settings::logs_dir().join(format!("engine-{}.log", g.index));
-            let out = settings::tmp_dir().join(format!("out-{}", g.index));
-            let child = match spawn_comfy(&engine_dir, port, Some(&yaml), &out, cpu, &env, &log) {
-                Ok(c) => c,
-                Err(e) => {
-                    emit_state(app, g.index, "error", port, Some(&e));
-                    return Err(e);
-                }
-            };
-            let (tx, rx) = oneshot::channel::<()>();
-            self.engines.lock().unwrap().insert(
-                g.index,
-                Entry { state: "starting".into(), port, stop: Some(tx), pid: child.id() },
-            );
-            emit_state(app, g.index, "starting", port, None);
-            self.supervise(app.clone(), g.index, port, child, rx, log);
+            self.start_one(app, g, models_dir, false)?;
         }
         Ok(())
+    }
+
+    fn start_one(&self, app: &AppHandle, g: &Gpu, models_dir: &str, low_memory: bool) -> Result<(), String> {
+        let engine_dir = settings::engine_dir();
+        let yaml = write_extra_model_paths(models_dir).map_err(|e| format!("cannot write model paths: {e}"))?;
+        let port = free_port().map_err(|e| e.to_string())?;
+        let cpu = g.backend == "cpu";
+        let env = device_env(&g.backend, g.device_index);
+        let log = settings::logs_dir().join(format!("engine-{}.log", g.index));
+        let out = settings::tmp_dir().join(format!("out-{}", g.index));
+        let child = match spawn_comfy(&engine_dir, port, Some(&yaml), &out, cpu, low_memory, &env, &log) {
+            Ok(c) => c,
+            Err(e) => {
+                emit_state(app, g.index, "error", port, Some(&e));
+                return Err(e);
+            }
+        };
+        let (tx, rx) = oneshot::channel::<()>();
+        self.engines.lock().unwrap().insert(
+            g.index,
+            Entry { state: "starting".into(), port, stop: Some(tx), pid: child.id(), low_memory },
+        );
+        emit_state(app, g.index, "starting", port, None);
+        self.supervise(app.clone(), g.index, port, child, rx, log);
+        Ok(())
+    }
+
+    /// Make sure this GPU's engine runs in the mode the next job needs, and is ready.
+    /// Wrong mode (or failed) = stop it and start it again with / without the low-memory flags.
+    /// The caller must make sure no job is running on this GPU.
+    pub async fn ensure_mode(&self, app: &AppHandle, g: &Gpu, models_dir: &str, low_memory: bool) -> Result<(), String> {
+        if !self.has_engine(g.index, low_memory) {
+            self.stop_gpu(app, g.index).await;
+            self.start_one(app, g, models_dir, low_memory)?;
+        }
+        let start = Instant::now();
+        loop {
+            let state = self.engines.lock().unwrap().get(&g.index).map(|e| e.state.clone());
+            match state.as_deref() {
+                Some("ready") => return Ok(()),
+                Some("error") | None => {
+                    let log = settings::logs_dir().join(format!("engine-{}.log", g.index));
+                    return Err(format!(
+                        "The engine did not start{}.\n{}",
+                        if low_memory { " in low-memory mode" } else { "" },
+                        log_tail(&log, 8)
+                    ));
+                }
+                _ => {}
+            }
+            if start.elapsed() > READY_TIMEOUT + Duration::from_secs(30) {
+                return Err("The engine took too long to start.".into());
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    }
+
+    /// Stop one GPU's engine (whole process tree) and forget it.
+    async fn stop_gpu(&self, app: &AppHandle, gpu_index: u32) {
+        let old = self.engines.lock().unwrap().remove(&gpu_index);
+        if let Some(mut e) = old {
+            if let Some(tx) = e.stop.take() {
+                let _ = tx.send(());
+            }
+            if let Some(pid) = e.pid {
+                kill_tree(pid).await;
+            }
+            emit_state(app, gpu_index, "stopped", e.port, None);
+            // Give Windows a moment to give the video memory back.
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+        }
     }
 
     fn supervise(&self, app: AppHandle, gpu: u32, port: u16, mut child: Child, mut stop_rx: oneshot::Receiver<()>, log: PathBuf) {
         let engines = self.engines.clone();
         tokio::spawn(async move {
+            // The engine of a GPU can be replaced (mode change): only touch the entry of this port.
             let set = |state: &str| {
                 if let Some(e) = engines.lock().unwrap().get_mut(&gpu) {
-                    e.state = state.to_string();
+                    if e.port == port {
+                        e.state = state.to_string();
+                    }
                 }
             };
+            // A replaced or stopped engine stays silent: its events would hide the new engine's state.
+            let current = || engines.lock().unwrap().get(&gpu).map(|e| e.port == port).unwrap_or(false);
             let ready = wait_ready(port, READY_TIMEOUT, || true);
             tokio::pin!(ready);
             let mut is_ready = false;
@@ -362,12 +439,12 @@ impl Runner {
                             Ok(_) => {
                                 is_ready = true;
                                 set("ready");
-                                emit_state(&app, gpu, "ready", port, None);
+                                if current() { emit_state(&app, gpu, "ready", port, None); }
                             }
                             Err(e) => {
                                 let msg = format!("{e}\n{}", log_tail(&log, 12));
                                 set("error");
-                                emit_state(&app, gpu, "error", port, Some(&msg));
+                                if current() { emit_state(&app, gpu, "error", port, Some(&msg)); }
                                 if let Some(pid) = child.id() { kill_tree(pid).await; }
                                 let _ = child.kill().await;
                                 break;
@@ -383,14 +460,13 @@ impl Runner {
                             log_tail(&log, 12)
                         );
                         set("error");
-                        emit_state(&app, gpu, "error", port, Some(&msg));
+                        if current() { emit_state(&app, gpu, "error", port, Some(&msg)); }
                         break;
                     }
                     _ = &mut stop_rx => {
                         if let Some(pid) = child.id() { kill_tree(pid).await; }
                         let _ = child.kill().await;
-                        engines.lock().unwrap().remove(&gpu);
-                        emit_state(&app, gpu, "stopped", port, None);
+                        // `stop_gpu` / `stop_all` already removed the entry and emitted "stopped".
                         return;
                     }
                 }
@@ -430,15 +506,29 @@ mod tests {
 
     #[test]
     fn args_never_disable_dynamic_vram() {
-        let a = build_args(8190, Some(Path::new("C:\\x\\y.yaml")), Path::new("C:\\out"), false);
+        let a = build_args(8190, Some(Path::new("C:\\x\\y.yaml")), Path::new("C:\\out"), false, false);
         assert!(!a.iter().any(|s| s.contains("disable-dynamic-vram")));
         assert!(a.windows(2).any(|w| w[0] == "--listen" && w[1] == "127.0.0.1"));
         assert!(a.windows(2).any(|w| w[0] == "--port" && w[1] == "8190"));
         assert!(a.iter().any(|s| s == "--extra-model-paths-config"));
         assert!(a.iter().any(|s| s == "--output-directory"));
         assert!(!a.iter().any(|s| s == "--cpu"));
-        let c = build_args(1, None, Path::new("o"), true);
+        let c = build_args(1, None, Path::new("o"), true, false);
         assert!(c.iter().any(|s| s == "--cpu"));
+    }
+
+    #[test]
+    fn low_memory_flags_only_when_asked_and_never_dynamic_vram_off() {
+        let normal = build_args(1, None, Path::new("o"), false, false);
+        for f in LOW_MEMORY_ARGS {
+            assert!(!normal.iter().any(|s| s == f), "{f} must not be in normal mode");
+        }
+        let low = build_args(1, None, Path::new("o"), false, true);
+        for f in ["--fast-disk", "--cache-none", "--disable-pinned-memory"] {
+            assert!(low.iter().any(|s| s == f), "{f} missing in low-memory mode");
+        }
+        assert!(!low.iter().any(|s| s.contains("disable-dynamic-vram")));
+        assert!(low.windows(2).any(|w| w[0] == "--port" && w[1] == "1"));
     }
 
     #[test]

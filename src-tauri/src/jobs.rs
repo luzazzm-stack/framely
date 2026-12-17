@@ -223,6 +223,7 @@ fn ext_rank(name: &str) -> Option<u8> {
 // ---------------------------------------------------------------- manager
 
 struct Handle {
+    gpu_index: u32,
     cancel: Arc<AtomicBool>,
     notify: Arc<Notify>,
 }
@@ -244,6 +245,11 @@ struct RunCtx {
 impl JobManager {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Is a video being made on this GPU right now?
+    pub fn running_on(&self, gpu_index: u32) -> bool {
+        self.jobs.lock().unwrap().values().any(|h| h.gpu_index == gpu_index)
     }
 
     pub fn cancel(&self, job_id: &str) -> Result<(), String> {
@@ -299,7 +305,7 @@ impl JobManager {
         self.jobs
             .lock()
             .unwrap()
-            .insert(job_id.clone(), Handle { cancel: cancel.clone(), notify: notify.clone() });
+            .insert(job_id.clone(), Handle { gpu_index: job.gpu_index, cancel: cancel.clone(), notify: notify.clone() });
 
         let this = self.clone();
         let jid = job_id.clone();

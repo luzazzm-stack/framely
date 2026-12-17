@@ -22,7 +22,7 @@ Framely/
 ## Runtime folders (user PC)
 - `%LOCALAPPDATA%\Framely\engine\` — uv.exe, python, venv, ComfyUI, ffmpeg, engine.json (installed versions).
 - `%LOCALAPPDATA%\Framely\settings.json` — models_dir, output_dir, gpu choice.
-- Models dir (default: `<drive with most free space>:\Framely\models`, user can change). ComfyUI gets it via `--extra-model-paths-config` yaml the app writes.
+- Models dir (default: `<drive>:\Framely\models`: the SSD with the most free space if it has >= 100 GB free, else the NTFS/ReFS drive with the most free space; user can change). ComfyUI gets it via `--extra-model-paths-config` yaml the app writes.
 - Output dir: `%USERPROFILE%\Videos\Framely`.
 
 ## Hardware detection (Rust, no external tools needed)
@@ -30,15 +30,15 @@ Framely/
 - NVIDIA driver version: `nvidia-smi --query-gpu=driver_version,name,memory.total --format=csv,noheader` if present (ships with driver). Min driver for cu128 torch: 570.
 - AMD: map name -> gfx arch (RX 9070*/9060* -> gfx1201/gfx1200, RX 7900* -> gfx1100, RX 7800/7700* -> gfx1101, RX 7600* -> gfx1102; others = unsupported/experimental).
 - Intel Arc: XPU backend (A-series / B-series).
-- RAM: GlobalMemoryStatusEx. Disks: free space per fixed drive (GetDiskFreeSpaceExW).
+- RAM: GlobalMemoryStatusEx. Disks: free space per fixed NTFS/ReFS drive (GetDiskFreeSpaceExW) and `ssd` per drive: `DeviceIoControl(\\.\X:, IOCTL_STORAGE_QUERY_PROPERTY, StorageDeviceSeekPenaltyProperty)`, no seek penalty = SSD; any failure = unknown = `ssd: false`.
 - Backend choice per GPU: `cuda` | `rocm` | `xpu` | `unsupported` (iGPU or < 6 GB VRAM => unsupported, shown honestly).
 
 ## Engine install (Rust, resumable, idempotent; each step records done in engine.json)
 1. VC++ runtime check (`C:\Windows\System32\vcruntime140_1.dll`). Missing -> download `https://aka.ms/vs/17/release/vc_redist.x64.exe`, run `/install /quiet /norestart` (UAC prompt is expected, tell user).
 2. uv: download latest `uv-x86_64-pc-windows-msvc.zip` from GitHub releases (astral-sh/uv), extract.
-3. `uv python install 3.12` (UV_PYTHON_INSTALL_DIR inside engine), `uv venv`.
+3. `uv python install 3.12` (UV_PYTHON_INSTALL_DIR inside engine), then `uv python find 3.12` (same dir), resolve the result through the `cpython-3.12-...` junction to the versioned folder (`cpython-3.12.x-...`), and `uv venv --python <that python.exe>`. The venv `home` is then a real folder, so it also starts from sessions that cannot follow junctions (SSH, WMI).
 4. PyTorch by backend:
-   - cuda: `uv pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu128`
+   - cuda: `uv pip install torch torchvision torchaudio --index-url <index>` with `<index>` = `https://download.pytorch.org/whl/cu130` when the NVIDIA driver major version is >= 580, else `.../cu128` (unknown driver = cu128). The index is part of the `torch` note in engine.json, so an engine installed with cu128 gets torch reinstalled from cu130 on the next setup run once the driver qualifies (`--reinstall-package` forces the swap).
    - rocm: AMD Windows wheels (per ComfyUI docs: AMD multi-arch PyTorch packages; exact index decided at implementation from rocm.docs.amd.com; keep as config string in engine config)
    - xpu: `--index-url https://download.pytorch.org/whl/xpu`
    - cpu (dev/testing only, hidden flag): `--index-url https://download.pytorch.org/whl/cpu`
@@ -47,10 +47,12 @@ Framely/
 7. ffmpeg: BtbN FFmpeg-Builds win64 gpl zip (GitHub release `latest`), keep `ffmpeg.exe`.
 8. Self-test: start ComfyUI on CPU-safe settings, GET `/system_stats` returns 200 and lists the device.
 Never pass `--disable-dynamic-vram` to ComfyUI (caused RAM blowups before).
+Engine step 8 and normal runs use no other special flags. Low-memory mode adds flags (see "Engine run").
 
 ## Engine run
 - One ComfyUI process per selected GPU: `python main.py --listen 127.0.0.1 --port <free port> --extra-model-paths-config <yaml> --output-directory <tmp>`; env `CUDA_VISIBLE_DEVICES=<index>` (cuda) / `HIP_VISIBLE_DEVICES` (rocm) / `ZE_AFFINITY_MASK` (xpu). Windows: CREATE_NO_WINDOW, kill whole process tree on app exit (Job Object).
 - Logs to `%LOCALAPPDATA%\Framely\logs\engine-<gpu>.log`.
+- **Low-memory mode:** for a job whose variant is `low_memory` on that GPU (see Fit below), that GPU's ComfyUI runs with the extra flags `--fast-disk --cache-none --disable-pinned-memory` (read the model from the SSD, no cache, no pinned RAM). `generate` restarts the GPU's engine if it runs in the other mode, and waits until it is ready; normal jobs get the normal flags back. It refuses (clear message) to switch mode while a video is running on that GPU. Proven on a 32 GB PC with MiniMax H3 (needs 48 GB): peak RAM 7.5 GB, peak VRAM 15.3 GB, 12 min for 2.3 s at 480p.
 
 ## Model catalog (`catalog/catalog.json`)
 ```json
@@ -66,14 +68,16 @@ Never pass `--disable-dynamic-vram` to ComfyUI (caused RAM blowups before).
      "est_seconds_5s_720p_16gb": 234 } ] } ] }
 ```
 Fit per GPU: **well** if vram >= rec_vram and ram >= rec_ram; **slow** if vram >= min_vram and ram >= min_ram; else **no** (with reason). Pick the best variant that fits (highest quality first).
+**Low-memory mode:** a variant that fails ONLY on RAM (video memory is fine) is **slow** with `low_memory: true` when the models folder is on an SSD (reason: "Runs in low-memory mode: reads the model from your SSD instead of RAM. Slower."). On a hard disk it stays **no**, and the reason says to move the models folder to an SSD. A normal slow variant is preferred over a low-memory one. The UI shows an amber warning on the model card and in Create, and asks for one confirm click before Generate.
+When no variant fits, `download_gb` is the size of the lightest variant (never 0). `blocker` ("ram" | "vram" | "other") says why a model is **no**; the disabled button on the card reads "Needs more RAM", "Needs a bigger GPU" or "Won't run on this PC" from it.
 Workflow templates use placeholders replaced by the app: `{{PROMPT}}`, `{{NEG_PROMPT}}`, `{{WIDTH}}`, `{{HEIGHT}}`, `{{FRAMES}}`, `{{FPS}}`, `{{STEPS}}`, `{{SEED}}`, `{{IMAGE}}` (uploaded filename), `{{OUT_PREFIX}}`. Values replace the whole JSON string `"{{X}}"` (numbers become numbers).
 
 ## IPC contract (Tauri commands, snake_case; UI calls via `invoke`)
-- `get_hardware() -> Hardware { gpus: [{index, name, vendor, vram_gb, backend, driver, supported, note}], ram_gb, disks: [{mount, free_gb, total_gb}], os }`
+- `get_hardware() -> Hardware { gpus: [{index, name, vendor, vram_gb, backend, driver, supported, note}], ram_gb, disks: [{mount, free_gb, total_gb, ssd}], os }`
 - `get_settings() / save_settings(Settings { models_dir, output_dir, gpu_indices: [u32] })`
 - `get_engine_status() -> { installed: bool, steps: [{id, title, state: "done"|"running"|"waiting"|"error", detail, progress: 0..1}], backend }`
 - `install_engine()` — starts install in background; emits `engine-progress` events (same shape as one step) and `engine-done` / `engine-error {message}`.
-- `get_catalog() -> Catalog with each model annotated: { fit: "well"|"slow"|"no", reason, chosen_variant, installed: bool, download_gb }`
+- `get_catalog() -> Catalog with each model annotated: { fit: "well"|"slow"|"no", reason, chosen_variant, installed: bool, download_gb, low_memory: bool, blocker, fit_per_gpu: [{gpu_index, fit, reason, chosen_variant, low_memory}] }`
 - `install_model(model_id, variant_id)` — emits `download-progress { model_id, bytes, total, speed_bps, eta_s }`, `download-done { model_id }`, `download-error`.
 - `cancel_download(model_id)`, `delete_model(model_id)`
 - `start_engines()` / `stop_engines()` — emits `engine-state { gpu_index, state: "starting"|"ready"|"error", port }`

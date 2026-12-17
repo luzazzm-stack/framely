@@ -1,5 +1,26 @@
 import type { CatalogModel, Fit, ModelVariant } from './types';
 
+// Shown on the model card and in Create for a model that runs in low-memory mode.
+export const LOW_MEMORY_WARNING =
+  "Low-memory mode. This model is bigger than your RAM, so Framely reads it from your SSD. It is much slower, it uses most of your PC's memory and disk while it runs, and your PC may feel slow. Close games, browsers and other heavy apps first, and don't use the PC for heavy work until the video is done.";
+
+// Text of the disabled button on a model that cannot run: match the real reason.
+export function cannotRunLabel(m: CatalogModel): string {
+  const b = m.blocker || (/^Needs at least \d+ GB RAM/.test(m.reason) ? 'ram' : /^Needs at least \d+ GB video memory/.test(m.reason) ? 'vram' : '');
+  if (b === 'ram') return 'Needs more RAM';
+  if (b === 'vram') return 'Needs a bigger GPU';
+  return "Won't run on this PC";
+}
+
+// Does this model run in low-memory mode on the given GPUs (or on the best GPU when none are given)?
+export function isLowMemory(m: CatalogModel | undefined, gpuIndexes?: number[]): boolean {
+  if (!m) return false;
+  if (gpuIndexes && gpuIndexes.length && m.fit_per_gpu) {
+    return m.fit_per_gpu.some((f) => gpuIndexes.includes(f.gpu_index) && f.low_memory);
+  }
+  return !!m.low_memory;
+}
+
 export function variantOf(m: CatalogModel): ModelVariant | null {
   const cv = m.chosen_variant;
   if (!cv) return m.variants[0] ?? null;

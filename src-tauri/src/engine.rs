@@ -33,7 +33,12 @@ pub const PYTHON_VERSION: &str = "3.12";
 /// ComfyUI's Windows AMD instructions require Python 3.13 for the AMD wheels.
 pub const PYTHON_VERSION_ROCM: &str = "3.13";
 
+/// CUDA 12.8 wheels: work with NVIDIA driver 570 and newer.
 pub const TORCH_INDEX_CUDA: &str = "https://download.pytorch.org/whl/cu128";
+/// CUDA 13.0 wheels: need NVIDIA driver 580 or newer. ComfyUI 0.48 warns that anything below cu130 is slow.
+pub const TORCH_INDEX_CUDA13: &str = "https://download.pytorch.org/whl/cu130";
+/// First NVIDIA driver major version that can run CUDA 13.0 wheels.
+pub const CUDA13_MIN_DRIVER: u32 = 580;
 pub const TORCH_INDEX_XPU: &str = "https://download.pytorch.org/whl/xpu";
 pub const TORCH_INDEX_CPU: &str = "https://download.pytorch.org/whl/cpu";
 /// AMD multi-architecture PyTorch packages (ComfyUI docs/installation.md, "AMD GPUs (Windows, ROCm 10.0)").
@@ -60,15 +65,27 @@ pub struct TorchPlan {
     pub packages: Vec<String>,
 }
 
+/// PyTorch index for NVIDIA by driver version text ("616.56"): cu130 from driver 580, else cu128.
+/// Unknown or unreadable driver = cu128 (works from driver 570, the app's minimum).
+pub fn cuda_index_for_driver(driver: &str) -> &'static str {
+    let major: u32 = driver.trim().split('.').next().and_then(|x| x.parse().ok()).unwrap_or(0);
+    if major >= CUDA13_MIN_DRIVER {
+        TORCH_INDEX_CUDA13
+    } else {
+        TORCH_INDEX_CUDA
+    }
+}
+
 /// What to install for a backend ("cuda" | "rocm" | "xpu" | "cpu").
-pub fn torch_plan(backend: &str, gfx: Option<&str>) -> Result<TorchPlan, String> {
+/// `driver`: NVIDIA driver version of the chosen GPU (empty when unknown). Only used for "cuda".
+pub fn torch_plan(backend: &str, gfx: Option<&str>, driver: &str) -> Result<TorchPlan, String> {
     let plain = |idx: &str| TorchPlan {
         python: PYTHON_VERSION.into(),
         index_url: idx.into(),
         packages: vec!["torch".into(), "torchvision".into(), "torchaudio".into()],
     };
     match backend {
-        "cuda" => Ok(plain(TORCH_INDEX_CUDA)),
+        "cuda" => Ok(plain(cuda_index_for_driver(driver))),
         "xpu" => Ok(plain(TORCH_INDEX_XPU)),
         "cpu" => Ok(plain(TORCH_INDEX_CPU)),
         "rocm" => {
@@ -99,8 +116,8 @@ pub struct Plan {
 
 /// Pick the engine backend. FRAMELY_FORCE_CPU=1 -> "cpu". Else the first selected supported GPU.
 pub fn plan_from_gpus(gpus: &[Gpu], selected: &[u32]) -> Result<Plan, String> {
-    let (backend, gfx) = if hardware::force_cpu() {
-        ("cpu".to_string(), None)
+    let (backend, gfx, driver) = if hardware::force_cpu() {
+        ("cpu".to_string(), None, String::new())
     } else {
         let pick = selected
             .iter()
@@ -108,7 +125,7 @@ pub fn plan_from_gpus(gpus: &[Gpu], selected: &[u32]) -> Result<Plan, String> {
             .find(|g| g.supported)
             .or_else(|| gpus.iter().find(|g| g.supported));
         match pick {
-            Some(g) => (g.backend.clone(), g.gfx.clone()),
+            Some(g) => (g.backend.clone(), g.gfx.clone(), g.driver.clone()),
             None => {
                 return Err(
                     "No supported GPU found. Framely needs an NVIDIA, AMD (RX 7600 or newer) or Intel Arc GPU with 6 GB or more video memory."
@@ -117,7 +134,7 @@ pub fn plan_from_gpus(gpus: &[Gpu], selected: &[u32]) -> Result<Plan, String> {
             }
         }
     };
-    let torch = torch_plan(&backend, gfx.as_deref())?;
+    let torch = torch_plan(&backend, gfx.as_deref(), &driver)?;
     Ok(Plan { backend, gfx, torch })
 }
 
@@ -535,15 +552,44 @@ async fn step_uv(ctx: &Ctx) -> Result<()> {
     Ok(())
 }
 
+/// The real python.exe behind a path that may go through a junction.
+/// uv keeps `cpython-3.12-...` as a junction to `cpython-3.12.16-...`. A venv whose `home` is the
+/// junction cannot be started from a session that cannot follow junctions (SSH, WMI), so the venv
+/// must point at the versioned folder. `canonicalize` follows junctions; strip the `\\?\` prefix.
+pub fn resolve_real_path(p: &Path) -> PathBuf {
+    let real = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let s = real.to_string_lossy();
+    match s.strip_prefix("\\\\?\\") {
+        Some(rest) if !rest.starts_with("UNC\\") => PathBuf::from(rest),
+        _ => real,
+    }
+}
+
 /// 3. Private Python + venv.
 async fn step_python(ctx: &Ctx) -> Result<()> {
     let py = ctx.plan.torch.python.clone();
     let mut c = ctx.uv_cmd();
     c.args(["python", "install", &py]);
     run_logged(ctx, "python", c, &format!("Installing Python {py}")).await?;
+    // Find the interpreter uv installed (same install dir) and use its real folder for the venv.
+    let mut find = ctx.uv_cmd();
+    find.args(["python", "find", &py]).stdout(Stdio::piped()).stderr(Stdio::null()).stdin(Stdio::null());
+    let out = find.output().await.context("Could not start uv to find Python")?;
+    let found = String::from_utf8_lossy(&out.stdout).lines().next().unwrap_or("").trim().to_string();
+    let target = if out.status.success() && !found.is_empty() {
+        let real = resolve_real_path(Path::new(&found));
+        if real.is_file() { real.to_string_lossy().to_string() } else { py.clone() }
+    } else {
+        py.clone()
+    };
     let mut c = ctx.uv_cmd();
-    c.args(["venv", "--clear", "--python", &py]).arg(venv_dir(&ctx.dir));
+    c.args(["venv", "--clear", "--python", &target]).arg(venv_dir(&ctx.dir));
     run_logged(ctx, "python", c, "Creating the Python environment").await
+}
+
+/// "torch[device-gfx1100]==2.13.0" -> "torch".
+fn package_name(spec: &str) -> &str {
+    spec.split(|c| c == '[' || c == '=' || c == '<' || c == '>' || c == ' ').next().unwrap_or(spec)
 }
 
 /// 4. PyTorch for the backend.
@@ -558,6 +604,11 @@ async fn step_torch(ctx: &Ctx) -> Result<()> {
     let mut c = ctx.uv_cmd();
     c.args(["pip", "install", "--python"]).arg(venv_python(&ctx.dir));
     c.args(&t.packages).args(["--index-url", &t.index_url]);
+    // An older engine may already have torch from another index (cu128 -> cu130): same version
+    // number, so uv would keep it. Force the swap.
+    for p in &t.packages {
+        c.args(["--reinstall-package", package_name(p)]);
+    }
     run_logged(ctx, "torch", c, "Installing PyTorch").await
 }
 
@@ -635,18 +686,94 @@ mod tests {
 
     #[test]
     fn torch_plans_per_backend() {
-        let c = torch_plan("cuda", None).unwrap();
+        let c = torch_plan("cuda", None, "572.16").unwrap();
         assert_eq!(c.index_url, "https://download.pytorch.org/whl/cu128");
         assert_eq!(c.python, "3.12");
         assert_eq!(c.packages, vec!["torch", "torchvision", "torchaudio"]);
-        assert_eq!(torch_plan("cpu", None).unwrap().index_url, "https://download.pytorch.org/whl/cpu");
-        assert_eq!(torch_plan("xpu", None).unwrap().index_url, "https://download.pytorch.org/whl/xpu");
-        let r = torch_plan("rocm", Some("gfx1100")).unwrap();
+        assert_eq!(torch_plan("cpu", None, "").unwrap().index_url, "https://download.pytorch.org/whl/cpu");
+        assert_eq!(torch_plan("xpu", None, "").unwrap().index_url, "https://download.pytorch.org/whl/xpu");
+        let r = torch_plan("rocm", Some("gfx1100"), "").unwrap();
         assert_eq!(r.packages[0], "torch[device-gfx1100]==2.13.0+rocm10.0.0");
         assert_eq!(r.packages[1], "torchvision[device-gfx1100]==0.28.0+rocm10.0.0");
         assert_eq!(r.python, "3.13");
-        assert!(torch_plan("rocm", None).unwrap().packages[0].contains("device-all"));
-        assert!(torch_plan("unsupported", None).is_err());
+        assert!(torch_plan("rocm", None, "").unwrap().packages[0].contains("device-all"));
+        assert!(torch_plan("unsupported", None, "").is_err());
+    }
+
+    #[test]
+    fn cuda_index_follows_driver_version() {
+        assert_eq!(cuda_index_for_driver("616.56"), "https://download.pytorch.org/whl/cu130");
+        assert_eq!(cuda_index_for_driver("580.00"), "https://download.pytorch.org/whl/cu130");
+        assert_eq!(cuda_index_for_driver("581"), "https://download.pytorch.org/whl/cu130");
+        assert_eq!(cuda_index_for_driver("579.99"), "https://download.pytorch.org/whl/cu128");
+        assert_eq!(cuda_index_for_driver("572.16"), "https://download.pytorch.org/whl/cu128");
+        assert_eq!(cuda_index_for_driver("570.1"), "https://download.pytorch.org/whl/cu128");
+        // unknown driver: safe default
+        assert_eq!(cuda_index_for_driver(""), "https://download.pytorch.org/whl/cu128");
+        assert_eq!(cuda_index_for_driver("abc"), "https://download.pytorch.org/whl/cu128");
+        assert_eq!(torch_plan("cuda", None, "616.56").unwrap().index_url, TORCH_INDEX_CUDA13);
+        assert_eq!(torch_plan("cuda", None, "").unwrap().index_url, TORCH_INDEX_CUDA);
+        // other backends ignore the driver
+        assert_eq!(torch_plan("xpu", None, "616.56").unwrap().index_url, TORCH_INDEX_XPU);
+    }
+
+    #[test]
+    fn plan_uses_the_driver_of_the_chosen_gpu() {
+        if hardware::force_cpu() {
+            return;
+        }
+        let mut g = gpu(0, "cuda", true);
+        g.driver = "616.56".into();
+        assert_eq!(plan_from_gpus(&[g.clone()], &[0]).unwrap().torch.index_url, TORCH_INDEX_CUDA13);
+        g.driver = "572.16".into();
+        assert_eq!(plan_from_gpus(&[g], &[0]).unwrap().torch.index_url, TORCH_INDEX_CUDA);
+    }
+
+    #[test]
+    fn cu128_engine_is_redone_on_new_driver() {
+        // Engine.json written by the old app: torch from cu128. New plan (driver 616) wants cu130.
+        let old = Plan { backend: "cuda".into(), gfx: None, torch: torch_plan("cuda", None, "572.16").unwrap() };
+        let new = Plan { backend: "cuda".into(), gfx: None, torch: torch_plan("cuda", None, "616.56").unwrap() };
+        let dir = tempfile::tempdir().unwrap();
+        let mut j = EngineJson::default();
+        j.steps.insert("torch".into(), expected_note("torch", &old));
+        std::fs::create_dir_all(venv_dir(dir.path()).join("Lib").join("site-packages").join("torch")).unwrap();
+        assert!(step_done("torch", dir.path(), &j, &old));
+        assert!(!step_done("torch", dir.path(), &j, &new));
+        assert!(expected_note("torch", &new).contains("cu130"));
+        // the selftest note is unchanged by the index, so it is re-run only because torch re-ran (later step)
+        assert_eq!(expected_note("python", &old), expected_note("python", &new));
+    }
+
+    #[test]
+    fn package_names_for_reinstall() {
+        assert_eq!(package_name("torch"), "torch");
+        assert_eq!(package_name("torch[device-gfx1100]==2.13.0+rocm10.0.0"), "torch");
+        assert_eq!(package_name("torchaudio==2.11.0.2+rocm10.0.0"), "torchaudio");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn junction_is_resolved_to_the_versioned_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("cpython-3.12.16-windows-x86_64-none");
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::write(real.join("python.exe"), b"x").unwrap();
+        let link = dir.path().join("cpython-3.12-windows-x86_64-none");
+        let st = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&real)
+            .output()
+            .unwrap();
+        assert!(st.status.success(), "mklink failed: {}", String::from_utf8_lossy(&st.stdout));
+        let resolved = resolve_real_path(&link.join("python.exe"));
+        let s = resolved.to_string_lossy().to_string();
+        assert!(s.contains("cpython-3.12.16-"), "{s}");
+        assert!(!s.contains("cpython-3.12-windows"), "{s}");
+        assert!(!s.starts_with("\\\\?\\"), "{s}");
+        // a path that does not exist comes back unchanged
+        assert_eq!(resolve_real_path(Path::new("Z:\\nope\\python.exe")), PathBuf::from("Z:\\nope\\python.exe"));
     }
 
     fn gpu(index: u32, backend: &str, supported: bool) -> Gpu {
@@ -676,7 +803,7 @@ mod tests {
 
     #[test]
     fn step_done_needs_matching_note() {
-        let plan = Plan { backend: "cpu".into(), gfx: None, torch: torch_plan("cpu", None).unwrap() };
+        let plan = Plan { backend: "cpu".into(), gfx: None, torch: torch_plan("cpu", None, "").unwrap() };
         let dir = tempfile::tempdir().unwrap();
         let mut j = EngineJson::default();
         std::fs::write(dir.path().join("uv.exe"), b"x").unwrap();
@@ -688,7 +815,7 @@ mod tests {
         let site = venv_dir(dir.path()).join("Lib").join("site-packages").join("torch");
         std::fs::create_dir_all(site).unwrap();
         assert!(step_done("torch", dir.path(), &j, &plan));
-        let cuda = Plan { backend: "cuda".into(), gfx: None, torch: torch_plan("cuda", None).unwrap() };
+        let cuda = Plan { backend: "cuda".into(), gfx: None, torch: torch_plan("cuda", None, "572.16").unwrap() };
         assert!(!step_done("torch", dir.path(), &j, &cuda));
     }
 

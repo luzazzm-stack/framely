@@ -33,6 +33,8 @@ pub struct Disk {
     pub mount: String,
     pub free_gb: f64,
     pub total_gb: f64,
+    /// True when Windows says the drive has no seek penalty (SSD / NVMe). Unknown counts as false.
+    pub ssd: bool,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -430,6 +432,7 @@ pub fn disks() -> Vec<Disk> {
                     mount: root,
                     free_gb: round1(avail as f64 / GIB),
                     total_gb: round1(total as f64 / GIB),
+                    ssd: drive_is_ssd(letter),
                 });
             }
         }
@@ -440,6 +443,85 @@ pub fn disks() -> Vec<Disk> {
 #[cfg(not(windows))]
 pub fn disks() -> Vec<Disk> {
     vec![]
+}
+
+/// Ask Windows whether `X:` has a seek penalty (IOCTL_STORAGE_QUERY_PROPERTY,
+/// StorageDeviceSeekPenaltyProperty). No seek penalty = SSD / NVMe.
+/// Any failure (no rights, spanned volume, odd driver) = unknown = false.
+#[cfg(windows)]
+pub fn drive_is_ssd(letter: char) -> bool {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+    use windows::Win32::System::Ioctl::{
+        PropertyStandardQuery, StorageDeviceSeekPenaltyProperty, DEVICE_SEEK_PENALTY_DESCRIPTOR,
+        IOCTL_STORAGE_QUERY_PROPERTY, STORAGE_PROPERTY_QUERY,
+    };
+    use windows::Win32::System::IO::DeviceIoControl;
+    let path: Vec<u16> = format!("\\\\.\\{}:", letter.to_ascii_uppercase())
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        // Access 0: enough for a property query, no admin rights needed.
+        let Ok(h) = CreateFileW(
+            PCWSTR(path.as_ptr()),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAGS_AND_ATTRIBUTES(0),
+            None,
+        ) else {
+            return false;
+        };
+        let query = STORAGE_PROPERTY_QUERY {
+            PropertyId: StorageDeviceSeekPenaltyProperty,
+            QueryType: PropertyStandardQuery,
+            AdditionalParameters: [0],
+        };
+        let mut desc = DEVICE_SEEK_PENALTY_DESCRIPTOR::default();
+        let mut returned = 0u32;
+        let ok = DeviceIoControl(
+            h,
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            Some(&query as *const _ as *const std::ffi::c_void),
+            std::mem::size_of::<STORAGE_PROPERTY_QUERY>() as u32,
+            Some(&mut desc as *mut _ as *mut std::ffi::c_void),
+            std::mem::size_of::<DEVICE_SEEK_PENALTY_DESCRIPTOR>() as u32,
+            Some(&mut returned),
+            None,
+        )
+        .is_ok();
+        let _ = CloseHandle(h);
+        ok && returned as usize >= std::mem::size_of::<DEVICE_SEEK_PENALTY_DESCRIPTOR>() && !desc.IncursSeekPenalty
+    }
+}
+
+#[cfg(not(windows))]
+pub fn drive_is_ssd(_letter: char) -> bool {
+    false
+}
+
+/// Drive letter of a Windows path ("D:\\x" -> 'D'). `None` for UNC or relative paths.
+pub fn drive_letter(path: &std::path::Path) -> Option<char> {
+    let s = path.to_string_lossy();
+    let s = s.trim_start_matches("\\\\?\\");
+    let mut it = s.chars();
+    let (a, b) = (it.next()?, it.next()?);
+    (a.is_ascii_alphabetic() && b == ':').then(|| a.to_ascii_uppercase())
+}
+
+/// Is this folder on a drive known to be an SSD? Unknown drive = false.
+pub fn path_on_ssd(disks: &[Disk], path: &std::path::Path) -> bool {
+    let Some(l) = drive_letter(path) else { return false };
+    disks
+        .iter()
+        .find(|d| d.mount.chars().next().map(|c| c.to_ascii_uppercase()) == Some(l))
+        .map(|d| d.ssd)
+        .unwrap_or(false)
 }
 
 pub fn os_string() -> String {
@@ -541,6 +623,30 @@ mod tests {
         // Intel Arc
         let (b, ok, _, _) = classify("intel", "Intel(R) Arc(TM) A770 Graphics", 16.0, None);
         assert_eq!((b.as_str(), ok), ("xpu", true));
+    }
+
+    #[test]
+    fn models_folder_ssd_lookup() {
+        let disks = vec![
+            Disk { mount: "C:\\".into(), free_gb: 20.0, total_gb: 200.0, ssd: true },
+            Disk { mount: "E:\\".into(), free_gb: 900.0, total_gb: 2000.0, ssd: false },
+        ];
+        let p = std::path::Path::new;
+        assert!(path_on_ssd(&disks, p("C:\\Framely\\models")));
+        assert!(path_on_ssd(&disks, p("c:/Framely/models")));
+        assert!(!path_on_ssd(&disks, p("E:\\Framely\\models")));
+        // not a listed drive, UNC path, relative path: unknown = false
+        assert!(!path_on_ssd(&disks, p("Z:\\models")));
+        assert!(!path_on_ssd(&disks, p("\\\\server\\share\\models")));
+        assert!(!path_on_ssd(&disks, p("models")));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn ssd_query_does_not_crash() {
+        // The answer depends on the PC; a missing drive must be false.
+        eprintln!("drive C: ssd = {}, disks = {:?}", drive_is_ssd('C'), disks());
+        assert!(!drive_is_ssd('Q') || std::path::Path::new("Q:\\").exists());
     }
 
     #[test]

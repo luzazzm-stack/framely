@@ -47,11 +47,18 @@ pub fn default_output_dir() -> PathBuf {
     base.join("Videos").join("Framely")
 }
 
-/// `<drive with most free space>:\Framely\models`.
+/// An SSD with at least this much free space is preferred for the models folder.
+pub const SSD_MIN_FREE_GB: f64 = 100.0;
+
+fn most_free<'a>(disks: impl Iterator<Item = &'a Disk>) -> Option<&'a Disk> {
+    disks.max_by(|a, b| a.free_gb.partial_cmp(&b.free_gb).unwrap_or(std::cmp::Ordering::Equal))
+}
+
+/// `<drive>:\Framely\models`. The SSD with the most free space wins if it has at least
+/// 100 GB free (models run much better from an SSD). Otherwise the drive with the most free space.
+/// `disks` only holds NTFS/ReFS fixed drives (see `hardware::disks`).
 pub fn default_models_dir(disks: &[Disk]) -> PathBuf {
-    let best = disks
-        .iter()
-        .max_by(|a, b| a.free_gb.partial_cmp(&b.free_gb).unwrap_or(std::cmp::Ordering::Equal));
+    let best = most_free(disks.iter().filter(|d| d.ssd && d.free_gb >= SSD_MIN_FREE_GB)).or_else(|| most_free(disks.iter()));
     match best {
         Some(d) => Path::new(&d.mount).join("Framely").join("models"),
         None => app_root().join("models"),
@@ -100,12 +107,32 @@ pub fn save(s: &Settings) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    fn disk(mount: &str, free: f64, ssd: bool) -> Disk {
+        Disk { mount: mount.into(), free_gb: free, total_gb: free * 2.0, ssd }
+    }
+
     #[test]
     fn picks_drive_with_most_free_space() {
-        let disks = vec![
-            Disk { mount: "C:\\".into(), free_gb: 20.0, total_gb: 200.0 },
-            Disk { mount: "D:\\".into(), free_gb: 800.0, total_gb: 1000.0 },
-        ];
+        let disks = vec![disk("C:\\", 20.0, false), disk("D:\\", 800.0, false)];
         assert_eq!(default_models_dir(&disks), PathBuf::from("D:\\Framely\\models"));
+    }
+
+    #[test]
+    fn prefers_ssd_with_100_gb_free_over_bigger_hdd() {
+        // The real case: E: is a slow SATA hard disk with more space, D: is an NVMe SSD.
+        let disks = vec![disk("C:\\", 30.0, true), disk("D:\\", 400.0, true), disk("E:\\", 1500.0, false)];
+        assert_eq!(default_models_dir(&disks), PathBuf::from("D:\\Framely\\models"));
+        // Two SSDs: the one with more free space.
+        let two = vec![disk("C:\\", 150.0, true), disk("D:\\", 400.0, true), disk("E:\\", 1500.0, false)];
+        assert_eq!(default_models_dir(&two), PathBuf::from("D:\\Framely\\models"));
+    }
+
+    #[test]
+    fn ssd_with_less_than_100_gb_free_falls_back_to_most_free_space() {
+        let disks = vec![disk("C:\\", 99.9, true), disk("E:\\", 1500.0, false)];
+        assert_eq!(default_models_dir(&disks), PathBuf::from("E:\\Framely\\models"));
+        // exactly 100 GB counts
+        let ok = vec![disk("C:\\", 100.0, true), disk("E:\\", 1500.0, false)];
+        assert_eq!(default_models_dir(&ok), PathBuf::from("C:\\Framely\\models"));
     }
 }

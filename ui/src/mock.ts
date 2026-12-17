@@ -60,8 +60,8 @@ const hardware: Hardware = {
   ],
   ram_gb: 32,
   disks: [
-    { mount: 'C:', free_gb: 118, total_gb: 476 },
-    { mount: 'D:', free_gb: 612, total_gb: 931 },
+    { mount: 'C:', free_gb: 118, total_gb: 476, ssd: true },
+    { mount: 'D:', free_gb: 612, total_gb: 931, ssd: true },
   ],
   os: 'Windows 11 Pro (build 26200)',
 };
@@ -180,6 +180,7 @@ interface Seed {
   min: number;
   rec: number;
   installed: boolean;
+  lowMem?: boolean;
 }
 
 const seeds: Seed[] = [
@@ -313,8 +314,9 @@ const seeds: Seed[] = [
     variantLabel: "w6a8 pruned + 8-step turbo LoRA",
     gb: 37.0,
     est: 0,
-    fit: "no",
-    reason: "Needs at least 16 GB video memory. Your GPU has 12.0 GB.",
+    fit: "slow",
+    reason: "Runs in low-memory mode: reads the model from your SSD instead of RAM. Slower. It normally needs 48 GB RAM and your PC has 31.8 GB.",
+    lowMem: true,
     min: 16,
     rec: 24,
     installed: false,
@@ -354,6 +356,8 @@ function toModel(s: Seed): CatalogModel {
     fit: s.fit,
     reason: s.reason,
     chosen_variant: s.fit === 'no' ? null : variant.id,
+    blocker: s.fit === 'no' ? 'vram' : '',
+    low_memory: !!s.lowMem,
     installed: s.installed,
     download_gb: s.gb,
   };

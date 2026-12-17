@@ -12,7 +12,7 @@ It runs on your own graphics card. No account, no subscription, nothing uploaded
 
 <a href="https://github.com/luzazzm-stack/framely/releases/latest/download/Framely-Setup.exe"><img src="docs/images/download-button.svg" width="340" alt="Download Framely for Windows"></a>
 
-<sub>Beta · version 0.1.0 · <a href="https://github.com/luzazzm-stack/framely/releases/latest">What's new</a></sub>
+<sub>Beta · version 0.1.1 · <a href="https://github.com/luzazzm-stack/framely/releases/latest">What's new</a></sub>
 
 <br><br>
 
@@ -70,6 +70,8 @@ If Windows asks for permission to install "Microsoft Visual C++", click **Yes**.
 
 You don't need to work this out yourself. Framely checks your PC and marks every model **Runs well**, **Runs slowly** or **Won't fit**.
 
+Not enough RAM for a big model, but your models folder is on an SSD? Framely can still run it in **low-memory mode**: it reads the model from the SSD instead of RAM. It is much slower and uses most of your PC's memory and disk while it runs, so close other heavy apps first.
+
 <details>
 <summary><b>AMD, Intel and laptop graphics</b></summary>
 <br>
@@ -118,7 +120,7 @@ They're saved in your <b>Videos\Framely</b> folder. You can also see them all in
 <details>
 <summary><b>Where are the models saved? They're big.</b></summary>
 <br>
-Framely picks the drive with the most free space and makes a <b>Framely\models</b> folder there. You can choose a different folder during setup or later in <b>Settings</b>.
+Framely picks the SSD with the most free space (if it has at least 100 GB free), otherwise the drive with the most free space, and makes a <b>Framely\models</b> folder there. You can choose a different folder during setup or later in <b>Settings</b>.
 </details>
 
 <details>

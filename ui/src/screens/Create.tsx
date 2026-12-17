@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState, type KeyboardEvent } from 'react';
 import { api } from '../api';
 import { ProgressBar, Thumb } from '../components/Bits';
 import { IconImage } from '../components/Icons';
-import { fmtDuration, shortGpu, shorten, variantOf } from '../format';
+import { fmtDuration, isLowMemory, LOW_MEMORY_WARNING, shortGpu, shorten, variantOf } from '../format';
 import { navigate } from '../router';
 import { useApp, type JobItem } from '../store';
 import type { CatalogModel, Mode } from '../types';
@@ -80,6 +80,7 @@ export function Create({ preselect }: { preselect: string | null }) {
   const [selected, setSelected] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const [confirming, setConfirming] = useState(false);
 
   // Pick a model: the one from the link, else keep the current, else the first installed.
   useEffect(() => {
@@ -116,6 +117,10 @@ export function Create({ preselect }: { preselect: string | null }) {
   const engineReady = targets.length > 0 && targets.every((g) => state.engines[g.index]?.state === 'ready');
   const engineFailed = targets.some((g) => state.engines[g.index]?.state === 'error');
 
+  // Low-memory mode on any chosen GPU: show the warning and ask once before Generate.
+  const lowMem = isLowMemory(model, targets.map((g) => g.index));
+  useEffect(() => setConfirming(false), [modelId, run, lowMem]);
+
   const modes: Mode[] = model?.modes ?? [];
   const canPhoto = modes.includes('i2v');
   const mode: Mode = imagePath && canPhoto ? 'i2v' : 't2v';
@@ -130,6 +135,7 @@ export function Create({ preselect }: { preselect: string | null }) {
 
   const onGenerate = async () => {
     if (!model) return;
+    setConfirming(false);
     const v = variantOf(model);
     if (!v) {
       setError('This model has no usable variant.');
@@ -239,11 +245,17 @@ export function Create({ preselect }: { preselect: string | null }) {
           <select id="model" className="input" value={modelId} onChange={(e) => setModelId(e.target.value)}>
             {installedModels.map((m) => (
               <option key={m.id} value={m.id}>
-                {m.name} · {m.fit === 'well' ? 'runs well' : m.fit === 'slow' ? 'runs slowly' : "won't fit"}
+                {m.name} · {m.fit === 'well' ? 'runs well' : m.low_memory ? 'low-memory mode' : m.fit === 'slow' ? 'runs slowly' : "won't fit"}
               </option>
             ))}
           </select>
         </div>
+
+        {lowMem && (
+          <div className="warn-box" role="note">
+            {LOW_MEMORY_WARNING}
+          </div>
+        )}
 
         <div className="field">
           <label htmlFor="prompt" className="label">
@@ -322,9 +334,31 @@ export function Create({ preselect }: { preselect: string | null }) {
           </div>
         )}
 
-        <button type="button" className="btn btn-primary btn-lg" disabled={genDisabled} onClick={() => void onGenerate()}>
-          {genLabel}
-        </button>
+        {confirming ? (
+          <div className="warn-box warn-confirm" role="alertdialog" aria-label="Confirm low-memory mode">
+            <strong>Start this video in low-memory mode?</strong>
+            <span>
+              It will be slow and will use most of your PC's memory and disk. Close games, browsers and other heavy apps first.
+            </span>
+            <div className="warn-actions">
+              <button type="button" className="btn btn-primary" onClick={() => void onGenerate()}>
+                Yes, make the video
+              </button>
+              <button type="button" className="btn btn-ghost" onClick={() => setConfirming(false)}>
+                Cancel
+              </button>
+            </div>
+          </div>
+        ) : (
+          <button
+            type="button"
+            className="btn btn-primary btn-lg"
+            disabled={genDisabled}
+            onClick={() => (lowMem ? setConfirming(true) : void onGenerate())}
+          >
+            {genLabel}
+          </button>
+        )}
       </section>
 
       <section className="create-side" aria-label="Preview and queue">

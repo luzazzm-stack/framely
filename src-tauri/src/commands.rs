@@ -106,7 +106,8 @@ pub async fn get_catalog(state: State<'_, AppState>) -> Result<Value, String> {
     let hw = detect().await?;
     let s = load_settings().await?;
     let models_dir = PathBuf::from(&s.models_dir);
-    tokio::task::spawn_blocking(move || catalog::annotate(&cat, &hw.gpus, hw.ram_gb, &models_dir, source))
+    let ssd = hardware::path_on_ssd(&hw.disks, &models_dir);
+    tokio::task::spawn_blocking(move || catalog::annotate(&cat, &hw.gpus, hw.ram_gb, &models_dir, ssd, source))
         .await
         .map_err(|e| e.to_string())
 }
@@ -181,6 +182,7 @@ pub async fn generate(app: AppHandle, state: State<'_, AppState>, job: Job) -> R
         .find(|m| m.id == job.model_id)
         .cloned()
         .ok_or_else(|| format!("Unknown model: {}", job.model_id))?;
+    let hw = detect().await?;
     let models_dir = PathBuf::from(&s.models_dir);
     let installed = downloads::installed_variant(&models_dir, &model.id)
         .ok_or_else(|| format!("{} is not downloaded yet.", model.name))?;
@@ -190,6 +192,23 @@ pub async fn generate(app: AppHandle, state: State<'_, AppState>, job: Job) -> R
         .find(|v| v.id == installed)
         .cloned()
         .ok_or_else(|| "The downloaded version is no longer in the catalog. Download it again.".to_string())?;
+    // Low-memory mode: the model needs more RAM than the PC has, but the models folder is on an SSD.
+    // Then this GPU's engine must run with the low-memory flags (and without them for normal models).
+    let gpu = hw
+        .gpus
+        .iter()
+        .find(|g| g.index == job.gpu_index)
+        .cloned()
+        .ok_or_else(|| format!("GPU {} was not found.", job.gpu_index))?;
+    let ssd = hardware::path_on_ssd(&hw.disks, &models_dir);
+    let low_memory = catalog::variant_low_memory(&variant, &gpu, hw.ram_gb, ssd);
+    if !state.runner.is_mode(job.gpu_index, low_memory) && state.jobs.running_on(job.gpu_index) {
+        return Err(
+            "A video is still being made on this GPU. This one needs the engine in a different mode, so wait until the first one is done."
+                .into(),
+        );
+    }
+    state.runner.ensure_mode(&app, &gpu, &s.models_dir, low_memory).await?;
     state
         .jobs
         .start(app, state.client.clone(), &state.runner, model, variant, s, job)

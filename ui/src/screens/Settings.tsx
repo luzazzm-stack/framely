@@ -13,6 +13,7 @@ export function Settings() {
   const [gpus, setGpus] = useState<number[]>([]);
   const [msg, setMsg] = useState('');
   const [bad, setBad] = useState(false);
+  const modelsDisk = hardware?.disks.find((d) => d.mount[0]?.toUpperCase() === models.trim()[0]?.toUpperCase());
 
   useEffect(() => {
     if (!settings) return;
@@ -70,6 +71,13 @@ export function Settings() {
             </button>
           </div>
           <div className="muted xs">Existing models are not moved. Move the files yourself, or download them again.</div>
+          {modelsDisk && (
+            <div className="muted xs">
+              {modelsDisk.ssd
+                ? 'This folder is on an SSD. Models bigger than your RAM can run in low-memory mode (slow).'
+                : 'This folder is on a hard disk (or the type is unknown). An SSD runs models faster and lets models bigger than your RAM run in low-memory mode.'}
+            </div>
+          )}
         </div>
         <div className="field">
           <label htmlFor="s-out" className="label">

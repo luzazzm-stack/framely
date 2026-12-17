@@ -1,7 +1,7 @@
 import { useMemo, useState, type ReactNode } from 'react';
 import { FitBadge, ProgressBar } from '../components/Bits';
 import { IconSearch } from '../components/Icons';
-import { fmtBytes, fmtDuration, fmtSpeed, variantOf } from '../format';
+import { cannotRunLabel, fmtBytes, fmtDuration, fmtSpeed, isLowMemory, LOW_MEMORY_WARNING, variantOf } from '../format';
 import { navigate } from '../router';
 import { useApp, type DownloadItem } from '../store';
 import type { CatalogModel, Disk, Fit, Gpu } from '../types';
@@ -66,7 +66,9 @@ function HardwareStrip() {
       <div className="hw-card">
         <div className="hw-label">Free disk{disk ? ` · ${disk.mount}` : ''}</div>
         <div className="hw-value">{disk ? `${Math.round(disk.free_gb)} GB` : 'Unknown'}</div>
-        <div className="hw-sub">Models take 5 to 80 GB each</div>
+        <div className="hw-sub">
+          Models take 5 to 80 GB each{disk ? (disk.ssd ? ' · SSD' : ' · hard disk') : ''}
+        </div>
       </div>
     </section>
   );
@@ -95,7 +97,7 @@ function ModelCard({ m, dl }: { m: CatalogModel; dl?: DownloadItem }) {
   } else if (m.fit === 'no') {
     action = (
       <button type="button" className="btn btn-off card-action" disabled>
-        Needs a bigger GPU
+        {cannotRunLabel(m)}
       </button>
     );
   } else {
@@ -119,6 +121,11 @@ function ModelCard({ m, dl }: { m: CatalogModel; dl?: DownloadItem }) {
       </div>
       <div className="model-desc">{m.description}</div>
       {m.reason && m.fit !== 'well' && <div className={`model-reason reason-${m.fit}`}>{m.reason}</div>}
+      {isLowMemory(m) && (
+        <div className="warn-box" role="note">
+          {LOW_MEMORY_WARNING}
+        </div>
+      )}
       <div className="chips-row">
         <span className="tag">
           {v ? `${v.label} · ` : ''}

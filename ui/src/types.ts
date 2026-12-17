@@ -17,6 +17,8 @@ export interface Disk {
   mount: string;
   free_gb: number;
   total_gb: number;
+  // No seek penalty (SSD / NVMe). False when unknown.
+  ssd: boolean;
 }
 
 export interface Hardware {
@@ -79,6 +81,17 @@ export interface ModelVariant {
   est_seconds_5s_720p_16gb?: number;
 }
 
+export type Blocker = 'ram' | 'vram' | 'other' | '';
+
+export interface FitPerGpu {
+  gpu_index: number;
+  fit: Fit;
+  reason: string;
+  chosen_variant: string | null;
+  // This GPU runs the model in low-memory mode (model bigger than RAM, read from the SSD).
+  low_memory: boolean;
+}
+
 // One catalog model, annotated by the backend (fit, reason, chosen_variant, installed, download_gb).
 export interface CatalogModel {
   id: string;
@@ -96,6 +109,11 @@ export interface CatalogModel {
   chosen_variant: string | ModelVariant | null;
   installed: boolean;
   download_gb: number;
+  // Runs only in low-memory mode: the model is bigger than RAM and is read from the SSD. Slow, heavy on the PC.
+  low_memory?: boolean;
+  // Why fit is "no": not enough RAM, not enough video memory, or something else.
+  blocker?: Blocker;
+  fit_per_gpu?: FitPerGpu[];
 }
 
 export interface Catalog {
