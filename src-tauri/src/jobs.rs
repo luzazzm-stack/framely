@@ -3,7 +3,7 @@
 
 use crate::catalog::{self, Model, Variant};
 use crate::gallery;
-use crate::runner::Runner;
+use crate::runner::{EngineRef, Runner};
 use crate::settings::Settings;
 use crate::util;
 use futures_util::StreamExt;
@@ -239,6 +239,9 @@ struct RunCtx {
     app: AppHandle,
     client: reqwest::Client,
     port: u16,
+    /// The engine this job was queued on. When the runner no longer has it, the job is over.
+    runner: Runner,
+    engine_id: u64,
     job_id: String,
     cancel: Arc<AtomicBool>,
     notify: Arc<Notify>,
@@ -261,6 +264,11 @@ impl JobManager {
         self.jobs.lock().unwrap().values().any(|h| h.gpu_index == gpu_index)
     }
 
+    /// Is any video being made or waiting?
+    pub fn any_running(&self) -> bool {
+        !self.jobs.lock().unwrap().is_empty()
+    }
+
     pub fn cancel(&self, job_id: &str) -> Result<(), String> {
         let jobs = self.jobs.lock().unwrap();
         let h = jobs.get(job_id).ok_or("No such running job.")?;
@@ -274,15 +282,13 @@ impl JobManager {
         self: &Arc<Self>,
         app: AppHandle,
         client: reqwest::Client,
-        runner: &Runner,
+        runner: Runner,
+        engine: EngineRef,
         model: Model,
         settings: Settings,
         job: Job,
         prepared: Prepared,
     ) -> Result<String, String> {
-        let port = runner.ready_port(job.gpu_index).ok_or_else(|| {
-            format!("The engine for GPU {} is not ready. Start the engines first.", job.gpu_index)
-        })?;
         let Prepared { template, image_path } = prepared;
 
         let job_id = util::random_id();
@@ -296,7 +302,16 @@ impl JobManager {
         let this = self.clone();
         let jid = job_id.clone();
         tokio::spawn(async move {
-            let ctx = RunCtx { app: app.clone(), client, port, job_id: jid.clone(), cancel, notify };
+            let ctx = RunCtx {
+                app: app.clone(),
+                client,
+                port: engine.port,
+                runner,
+                engine_id: engine.id,
+                job_id: jid.clone(),
+                cancel,
+                notify,
+            };
             let res = run_job(&ctx, &template, &model, &settings, &job, image_path).await;
             this.jobs.lock().unwrap().remove(&jid);
             match res {
@@ -351,10 +366,17 @@ pub fn validate_job(model: &Model, variant: &Variant, job: &Job) -> Result<(Stri
     Ok((wf_rel, image_path))
 }
 
-/// `validate_job` plus loading the workflow template.
-pub async fn prepare_job(client: &reqwest::Client, model: &Model, variant: &Variant, job: &Job) -> Result<Prepared, String> {
+/// `validate_job` plus loading the workflow template. `remote_catalog`: the catalog came from the
+/// remote, so its workflow is the one that belongs to it.
+pub async fn prepare_job(
+    client: &reqwest::Client,
+    model: &Model,
+    variant: &Variant,
+    job: &Job,
+    remote_catalog: bool,
+) -> Result<Prepared, String> {
     let (wf_rel, image_path) = validate_job(model, variant, job)?;
-    let template = catalog::load_workflow(client, &wf_rel).await?;
+    let template = catalog::load_workflow(client, &wf_rel, remote_catalog).await?;
     Ok(Prepared { template, image_path })
 }
 
@@ -426,16 +448,41 @@ async fn submit_prompt(ctx: &RunCtx, wf: &Value, client_id: &str) -> Result<Stri
         .ok_or_else(|| "ComfyUI did not return a prompt id".into())
 }
 
-async fn history_entry(ctx: &RunCtx, prompt_id: &str) -> Option<Value> {
-    let r = ctx
-        .client
-        .get(format!("{}/history/{prompt_id}", base(ctx.port)))
+/// One look at `/history`.
+enum Poll {
+    Entry(Value),
+    /// Not in the history yet (or no usable answer: a busy engine may answer late).
+    NotYet,
+    /// Nothing listens on the port any more.
+    Unreachable,
+}
+
+async fn history_entry(client: &reqwest::Client, port: u16, prompt_id: &str) -> Poll {
+    let sent = client
+        .get(format!("{}/history/{prompt_id}", base(port)))
         .timeout(Duration::from_secs(10))
         .send()
-        .await
-        .ok()?;
-    let v: Value = r.json().await.ok()?;
-    v.get(prompt_id).cloned()
+        .await;
+    let r = match sent {
+        Ok(r) => r,
+        Err(e) if e.is_connect() => return Poll::Unreachable,
+        Err(_) => return Poll::NotYet,
+    };
+    match r.json::<Value>().await.ok().and_then(|v| v.get(prompt_id).cloned()) {
+        Some(h) => Poll::Entry(h),
+        None => Poll::NotYet,
+    }
+}
+
+/// Polls in a row (4 s apart) without a connection before a job gives up on an engine whose process
+/// still runs. A crashed process is noticed by the runner long before this.
+const MAX_UNREACHABLE_POLLS: u32 = 30;
+
+fn engine_gone_message(gpu_index: u32) -> String {
+    format!(
+        "The engine stopped while this video was being made (it may have run out of memory). Start it again on the Create screen. Log: {}",
+        crate::settings::logs_dir().join(format!("engine-{gpu_index}.log")).display()
+    )
 }
 
 async fn vram_used_gb(ctx: &RunCtx) -> Option<f64> {
@@ -453,31 +500,21 @@ async fn vram_used_gb(ctx: &RunCtx) -> Option<f64> {
     Some(util::round1(((total - free).max(0.0)) / util::GIB))
 }
 
-/// Cancel on the ComfyUI side: drop it from the queue, interrupt only if it is the one running.
-async fn cancel_remote(ctx: &RunCtx, prompt_id: &str) {
-    let _ = ctx
-        .client
-        .post(format!("{}/queue", base(ctx.port)))
+/// Cancel on the ComfyUI side: drop it from the queue, then interrupt it if it is the one running.
+/// With a `prompt_id` in the body ComfyUI (0.48.0, server.py) stops only that job, never the next one.
+async fn cancel_remote(client: &reqwest::Client, port: u16, prompt_id: &str) {
+    let _ = client
+        .post(format!("{}/queue", base(port)))
         .json(&json!({ "delete": [prompt_id] }))
         .timeout(Duration::from_secs(5))
         .send()
         .await;
-    let running = async {
-        let r = ctx.client.get(format!("{}/queue", base(ctx.port))).timeout(Duration::from_secs(5)).send().await.ok()?;
-        let v: Value = r.json().await.ok()?;
-        let arr = v.get("queue_running")?.as_array()?.clone();
-        Some(arr.iter().any(|e| e.get(1).and_then(|x| x.as_str()) == Some(prompt_id)))
-    }
-    .await
-    .unwrap_or(false);
-    if running {
-        let _ = ctx
-            .client
-            .post(format!("{}/interrupt", base(ctx.port)))
-            .timeout(Duration::from_secs(5))
-            .send()
-            .await;
-    }
+    let _ = client
+        .post(format!("{}/interrupt", base(port)))
+        .json(&json!({ "prompt_id": prompt_id }))
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await;
 }
 
 async fn run_job(
@@ -533,11 +570,15 @@ async fn run_job(
     let mut poll = tokio::time::interval(Duration::from_secs(4));
     poll.tick().await;
     let mut finished = false;
+    let mut unreachable = 0u32;
 
     while !finished {
         if ctx.cancel.load(Ordering::SeqCst) {
-            cancel_remote(ctx, &prompt_id).await;
+            cancel_remote(&ctx.client, ctx.port, &prompt_id).await;
             return Err("cancelled".into());
+        }
+        if !ctx.runner.is_alive(job.gpu_index, ctx.engine_id) {
+            return Err(engine_gone_message(job.gpu_index));
         }
         let ws_next = async {
             match ws.as_mut() {
@@ -549,11 +590,21 @@ async fn run_job(
             _ = ctx.notify.notified() => { /* loop re-checks the cancel flag */ }
             _ = poll.tick() => {
                 // Source of truth if a websocket message is missed.
-                if let Some(h) = history_entry(ctx, &prompt_id).await {
-                    if h.pointer("/status/status_str").and_then(|s| s.as_str()) == Some("error") {
-                        return Err(history_error(&h));
+                match history_entry(&ctx.client, ctx.port, &prompt_id).await {
+                    Poll::Entry(h) => {
+                        unreachable = 0;
+                        if h.pointer("/status/status_str").and_then(|s| s.as_str()) == Some("error") {
+                            return Err(history_error(&h));
+                        }
+                        if !extract_outputs(&h).is_empty() { finished = true; }
                     }
-                    if !extract_outputs(&h).is_empty() { finished = true; }
+                    Poll::NotYet => unreachable = 0,
+                    Poll::Unreachable => {
+                        unreachable += 1;
+                        if unreachable >= MAX_UNREACHABLE_POLLS {
+                            return Err(engine_gone_message(job.gpu_index));
+                        }
+                    }
                 }
             }
             msg = ws_next => {
@@ -598,7 +649,7 @@ async fn run_job(
     let entry = {
         let mut got = None;
         for _ in 0..10 {
-            if let Some(h) = history_entry(ctx, &prompt_id).await {
+            if let Poll::Entry(h) = history_entry(&ctx.client, ctx.port, &prompt_id).await {
                 if !extract_outputs(&h).is_empty() {
                     got = Some(h);
                     break;
@@ -747,6 +798,64 @@ mod tests {
         let (wf, image) = validate_job(&m, &v, &ok).unwrap();
         assert_eq!(wf, "workflows/i2v.json");
         assert_eq!(image.as_deref(), Some(img.to_string_lossy().as_ref()));
+    }
+
+    /// A tiny server that records each request (first line + body) and answers 200 "{}".
+    async fn record_requests() -> (u16, Arc<Mutex<Vec<(String, String)>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen2 = seen.clone();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut got = Vec::new();
+                let mut buf = [0u8; 4096];
+                loop {
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    got.extend_from_slice(&buf[..n]);
+                    let text = String::from_utf8_lossy(&got).to_string();
+                    if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                        let len = head
+                            .lines()
+                            .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().to_string()))
+                            .and_then(|v| v.parse::<usize>().ok())
+                            .unwrap_or(0);
+                        if body.len() >= len || n == 0 {
+                            let first = head.lines().next().unwrap_or("").to_string();
+                            seen2.lock().unwrap().push((first, body.to_string()));
+                            break;
+                        }
+                    }
+                    if n == 0 {
+                        break;
+                    }
+                }
+                let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}").await;
+            }
+        });
+        (port, seen)
+    }
+
+    #[tokio::test]
+    async fn stop_interrupts_only_its_own_prompt() {
+        let (port, seen) = record_requests().await;
+        cancel_remote(&reqwest::Client::new(), port, "abc-123").await;
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert!(seen[0].0.starts_with("POST /queue "), "{:?}", seen[0]);
+        assert!(seen[1].0.starts_with("POST /interrupt "), "{:?}", seen[1]);
+        let body: Value = serde_json::from_str(&seen[1].1).unwrap();
+        assert_eq!(body, json!({ "prompt_id": "abc-123" }), "a bare /interrupt would stop whatever runs now");
+    }
+
+    #[tokio::test]
+    async fn history_poll_tells_a_dead_port_from_a_waiting_engine() {
+        let (port, _seen) = record_requests().await;
+        let client = reqwest::Client::new();
+        assert!(matches!(history_entry(&client, port, "p").await, Poll::NotYet));
+        let dead = crate::runner::free_port().unwrap();
+        assert!(matches!(history_entry(&client, dead, "p").await, Poll::Unreachable));
     }
 
     #[tokio::test]

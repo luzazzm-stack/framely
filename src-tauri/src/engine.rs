@@ -267,10 +267,13 @@ impl EngineManager {
 
     pub fn status(&self, dir: &Path, plan: Result<&Plan, &str>) -> EngineStatus {
         let overlay = self.overlay.lock().unwrap();
+        let running = self.is_running();
         let j = read_engine_json(dir);
         let mut steps = Vec::new();
         for (id, title) in STEPS.iter() {
-            if let Some(s) = overlay.get(*id) {
+            // The last setup run only speaks for the present while it runs, or for the step it failed
+            // on. Its "done" steps were done for ITS plan; the plan may have changed since (new card).
+            if let Some(s) = overlay.get(*id).filter(|s| running || s.state == "error") {
                 steps.push(s.clone());
                 continue;
             }
@@ -287,7 +290,8 @@ impl EngineManager {
                 progress: if state == "done" { 1.0 } else { 0.0 },
             });
         }
-        let installed = steps.iter().all(|s| s.state == "done");
+        // "Installed" is what is on disk for the current plan, never what a setup run remembers.
+        let installed = plan.map(|p| STEPS.iter().all(|(id, _)| step_done(id, dir, &j, p))).unwrap_or(false);
         EngineStatus {
             installed,
             steps,
@@ -547,12 +551,12 @@ async fn step_vcredist(ctx: &Ctx) -> Result<()> {
     let code = out.status.code().unwrap_or(-1);
     // 0 ok, 3010 ok but reboot suggested, 1638 newer version already installed.
     if !matches!(code, 0 | 3010 | 1638) && !vcruntime_present() {
+        // The file may be the problem: the next try downloads it again.
+        let _ = std::fs::remove_file(&exe);
         bail!(
             "The Visual C++ runtime install did not finish (code {code}). If you clicked No on the Windows prompt, run Framely setup again and click Yes."
         );
     }
-        // The file may be the problem: the next try downloads it again.
-        let _ = std::fs::remove_file(&exe);
     let _ = std::fs::remove_file(&exe);
     Ok(())
 }
@@ -863,7 +867,44 @@ mod tests {
             note: String::new(),
             device_index: 0,
             gfx: None,
+            cuda_uuid: None,
         }
+    }
+
+    #[test]
+    fn status_after_setup_follows_a_change_of_graphics_card() {
+        let first = Plan { backend: "cpu".into(), gfx: None, torch: torch_plan("cpu", None, "").unwrap() };
+        let rocm = Plan { backend: "rocm".into(), gfx: None, torch: torch_plan("rocm", None, "").unwrap() };
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        for p in [uv_exe(d), venv_python(d), comfy_dir(d).join("main.py"), ffmpeg_exe(d)] {
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, b"x").unwrap();
+        }
+        std::fs::create_dir_all(venv_dir(d).join("Lib").join("site-packages").join("torch")).unwrap();
+        std::fs::create_dir_all(comfy_dir(d).join("custom_nodes").join("ComfyUI-GGUF")).unwrap();
+        let mut j = EngineJson::default();
+        for (id, _) in STEPS {
+            j.steps.insert(id.into(), expected_note(id, &first));
+        }
+        write_engine_json(d, &j).unwrap();
+        // What a finished setup leaves in memory: every step "done".
+        let m = EngineManager::default();
+        for (id, title) in STEPS {
+            m.overlay.lock().unwrap().insert(
+                id.into(),
+                StepStatus { id: id.into(), title: title.into(), state: "done".into(), detail: String::new(), progress: 1.0 },
+            );
+        }
+        if vcruntime_present() {
+            assert!(m.status(d, Ok(&first)).installed);
+        }
+        let s = m.status(d, Ok(&rocm));
+        assert!(!s.installed, "the engine on disk is not built for this card");
+        assert_eq!(s.steps.iter().find(|s| s.id == "torch").unwrap().state, "waiting");
+        // A failed step is still shown after the run.
+        m.overlay.lock().unwrap().get_mut("torch").unwrap().state = "error".into();
+        assert_eq!(m.status(d, Ok(&rocm)).steps.iter().find(|s| s.id == "torch").unwrap().state, "error");
     }
 
     #[test]

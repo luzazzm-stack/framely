@@ -7,11 +7,13 @@ use crate::util::hidden_command;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
 use tokio::process::Child;
 use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
 
 pub const READY_TIMEOUT: Duration = Duration::from_secs(600);
 pub const SELFTEST_TIMEOUT: Duration = Duration::from_secs(480);
@@ -87,7 +89,8 @@ pub async fn kill_tree(pid: u32) {
 /// Proven on a 32 GB PC running a model that needs 48 GB: peak RAM 7.5 GB.
 pub const LOW_MEMORY_ARGS: [&str; 3] = ["--fast-disk", "--cache-none", "--disable-pinned-memory"];
 
-/// ComfyUI arguments. NEVER pass `--disable-dynamic-vram` (caused RAM blowups before).
+/// ComfyUI arguments. `--disable-metadata`: without it `SaveVideo` writes the whole workflow (the
+/// prompt and the photo's file name) into the MP4 the user may send to someone. NEVER pass `--disable-dynamic-vram` (caused RAM blowups before).
 pub fn build_args(port: u16, yaml: Option<&Path>, out_dir: &Path, cpu: bool, low_memory: bool) -> Vec<String> {
     let mut a: Vec<String> = vec![
         "main.py".into(),
@@ -98,6 +101,7 @@ pub fn build_args(port: u16, yaml: Option<&Path>, out_dir: &Path, cpu: bool, low
         "--output-directory".into(),
         out_dir.to_string_lossy().to_string(),
         "--disable-auto-launch".into(),
+        "--disable-metadata".into(),
     ];
     if let Some(y) = yaml {
         a.push("--extra-model-paths-config".into());
@@ -113,11 +117,13 @@ pub fn build_args(port: u16, yaml: Option<&Path>, out_dir: &Path, cpu: bool, low
 }
 
 /// Device-selection env var per backend. `device_index` = index among adapters of that vendor.
-pub fn device_env(backend: &str, device_index: u32) -> Vec<(String, String)> {
+/// `cuda_uuid` is set on PCs with several NVIDIA cards: the order Windows lists them in is not CUDA's
+/// order, so the card is named by its UUID instead.
+pub fn device_env(backend: &str, device_index: u32, cuda_uuid: Option<&str>) -> Vec<(String, String)> {
     match backend {
         "cuda" => vec![
             ("CUDA_DEVICE_ORDER".into(), "PCI_BUS_ID".into()),
-            ("CUDA_VISIBLE_DEVICES".into(), device_index.to_string()),
+            ("CUDA_VISIBLE_DEVICES".into(), cuda_uuid.map(str::to_string).unwrap_or_else(|| device_index.to_string())),
         ],
         "rocm" => vec![("HIP_VISIBLE_DEVICES".into(), device_index.to_string())],
         "xpu" => vec![("ZE_AFFINITY_MASK".into(), device_index.to_string())],
@@ -152,9 +158,11 @@ pub fn extra_model_paths_yaml(models_dir: &str) -> String {
     s
 }
 
-pub fn write_extra_model_paths(models_dir: &str) -> std::io::Result<PathBuf> {
+/// One file per GPU: ComfyUI reads it a few seconds after its start, so another GPU's engine (started
+/// with another models folder) must not rewrite it.
+pub fn write_extra_model_paths(gpu_index: u32, models_dir: &str) -> std::io::Result<PathBuf> {
     std::fs::create_dir_all(settings::app_root())?;
-    let p = settings::app_root().join("extra_model_paths.yaml");
+    let p = settings::app_root().join(format!("extra_model_paths-{gpu_index}.yaml"));
     std::fs::write(&p, extra_model_paths_yaml(models_dir))?;
     Ok(p)
 }
@@ -259,13 +267,9 @@ pub async fn self_test(
     let log = settings::logs_dir().join("engine-selftest.log");
     let out = settings::tmp_dir().join("selftest");
     let mut child = spawn_comfy(engine_dir, port, None, &out, true, false, &[], &log).map_err(anyhow::Error::msg)?;
-    let pid = child.id();
     on_detail("Waiting for ComfyUI to start...".into());
     let res = wait_ready(port, SELFTEST_TIMEOUT, || matches!(child.try_wait(), Ok(None))).await;
-    if let Some(pid) = pid {
-        kill_tree(pid).await;
-    }
-    let _ = child.kill().await;
+    end_process(&mut child).await;
     match res {
         Ok(stats) => first_device_name(&stats)
             .ok_or_else(|| anyhow::anyhow!("ComfyUI answered but listed no device.")),
@@ -279,18 +283,67 @@ pub async fn self_test(
 
 // ---------------------------------------------------------------- the runner
 
+/// The life of the engine of one GPU. No entry in the map = stopped.
+///
+/// | state     | meaning                                   | set by                                  |
+/// |-----------|-------------------------------------------|-----------------------------------------|
+/// | Starting  | process runs, not answering yet           | `launch`                                |
+/// | Ready     | answering, jobs may use it                | its supervisor                          |
+/// | Failed    | process is gone on its own (UI: "error")  | its supervisor                          |
+/// | Switching | old engine stopping, new one not started  | `begin_switch` (only from `ensure_mode`) |
+///
+/// Entries are removed by `stop_all` and by a failed restart in `ensure_mode`. `start` replaces a
+/// Failed entry. Every engine has its own `id`: a supervisor, a job or a waiter only ever acts on the
+/// engine it started with. Only the supervisor, which owns the process, kills it (`stop_all` also
+/// does, while the pid is provably still ours).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum EngineState {
+    Starting,
+    Ready,
+    Switching,
+    Failed,
+}
+
+impl EngineState {
+    fn label(self) -> &'static str {
+        match self {
+            EngineState::Starting => "starting",
+            EngineState::Ready => "ready",
+            EngineState::Switching => "switching",
+            EngineState::Failed => "error",
+        }
+    }
+}
+
+/// The engine a job runs on.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EngineRef {
+    pub id: u64,
+    pub port: u16,
+}
+
 struct Entry {
-    state: String,
+    id: u64,
+    state: EngineState,
     port: u16,
     stop: Option<oneshot::Sender<()>>,
+    /// The supervisor task. It ends after the process is gone.
+    task: Option<JoinHandle<()>>,
+    /// Some only while the supervisor still holds the process handle, so Windows cannot have given the
+    /// number to another program: the supervisor clears it (under the map lock) before it lets go.
     pid: Option<u32>,
     /// Started with the low-memory flags.
     low_memory: bool,
+    /// The models folder ComfyUI read at its start.
+    models_dir: String,
 }
+
+type Engines = Arc<Mutex<HashMap<u32, Entry>>>;
 
 #[derive(Default, Clone)]
 pub struct Runner {
-    engines: Arc<Mutex<HashMap<u32, Entry>>>,
+    engines: Engines,
+    next_id: Arc<AtomicU64>,
 }
 
 fn emit_state(app: &AppHandle, gpu: u32, state: &str, port: u16, message: Option<&str>) {
@@ -301,15 +354,88 @@ fn emit_state(app: &AppHandle, gpu: u32, state: &str, port: u16, message: Option
     let _ = app.emit("engine-state", v);
 }
 
+/// A GPU gets a new engine when it has none, or only a failed one.
+fn needs_start(map: &HashMap<u32, Entry>, gpu_index: u32) -> bool {
+    map.get(&gpu_index).map(|e| e.state == EngineState::Failed).unwrap_or(true)
+}
+
+async fn end_process(child: &mut Child) {
+    if let Some(pid) = child.id() {
+        kill_tree(pid).await;
+    }
+    let _ = child.kill().await;
+}
+
+/// Watch one ComfyUI process until it is gone. `emit` reports "ready" / "error", and stays silent for
+/// an engine that was replaced or stopped (its events would hide the new engine's state).
+async fn supervise(
+    engines: Engines,
+    gpu: u32,
+    id: u64,
+    port: u16,
+    mut child: Child,
+    mut stop_rx: oneshot::Receiver<()>,
+    log: PathBuf,
+    emit: impl Fn(&str, Option<&str>) + Send,
+) {
+    let ready = wait_ready(port, READY_TIMEOUT, || true);
+    tokio::pin!(ready);
+    let mut is_ready = false;
+    let why = loop {
+        tokio::select! {
+            r = &mut ready, if !is_ready => match r {
+                Ok(_) => {
+                    is_ready = true;
+                    let ours = match engines.lock().unwrap().get_mut(&gpu) {
+                        Some(e) if e.id == id => {
+                            e.state = EngineState::Ready;
+                            true
+                        }
+                        _ => false,
+                    };
+                    if ours {
+                        emit("ready", None);
+                    }
+                }
+                Err(e) => {
+                    end_process(&mut child).await;
+                    break format!("{e}\n{}", log_tail(&log, 12));
+                }
+            },
+            st = child.wait() => {
+                let code = st.ok().and_then(|s| s.code());
+                break format!(
+                    "ComfyUI stopped (exit code {}). Log: {}\n{}",
+                    code.map(|c| c.to_string()).unwrap_or_else(|| "?".into()),
+                    log.display(),
+                    log_tail(&log, 12)
+                );
+            }
+            _ = &mut stop_rx => {
+                // Whoever stopped it has already removed or replaced the entry.
+                end_process(&mut child).await;
+                return;
+            }
+        }
+    };
+    let ours = match engines.lock().unwrap().get_mut(&gpu) {
+        Some(e) if e.id == id => {
+            e.state = EngineState::Failed;
+            e.pid = None;
+            e.stop = None;
+            true
+        }
+        _ => false,
+    };
+    if ours {
+        emit("error", Some(&why));
+    }
+    // `child` is dropped here, after its pid left the entry.
+}
+
 impl Runner {
     pub fn new() -> Self {
         Self::default()
-    }
-
-    /// Port of the engine for this GPU, only if it is ready.
-    pub fn ready_port(&self, gpu_index: u32) -> Option<u16> {
-        let e = self.engines.lock().unwrap();
-        e.get(&gpu_index).filter(|x| x.state == "ready").map(|x| x.port)
     }
 
     pub fn states(&self) -> Vec<(u32, String, u16)> {
@@ -317,86 +443,149 @@ impl Runner {
             .lock()
             .unwrap()
             .iter()
-            .map(|(k, v)| (*k, v.state.clone(), v.port))
+            .map(|(k, v)| (*k, v.state.label().to_string(), v.port))
             .collect()
     }
 
-    /// Is the engine for this GPU running (or starting) in this mode, and not failed?
-    pub fn is_mode(&self, gpu_index: u32, low_memory: bool) -> bool {
-        self.has_engine(gpu_index, low_memory)
+    /// Is this exact engine still there and answering? A job asks this about the engine it runs on.
+    pub fn is_alive(&self, gpu_index: u32, id: u64) -> bool {
+        let e = self.engines.lock().unwrap();
+        e.get(&gpu_index).map(|x| x.id == id && x.state == EngineState::Ready).unwrap_or(false)
     }
 
-    fn has_engine(&self, gpu_index: u32, low_memory: bool) -> bool {
+    /// Is the engine for this GPU running (or starting) with these flags and this models folder?
+    pub fn is_mode(&self, gpu_index: u32, low_memory: bool, models_dir: &str) -> bool {
+        self.usable(gpu_index, low_memory, models_dir).is_some()
+    }
+
+    fn usable(&self, gpu_index: u32, low_memory: bool, models_dir: &str) -> Option<u64> {
         let e = self.engines.lock().unwrap();
         e.get(&gpu_index)
-            .map(|x| x.low_memory == low_memory && x.state != "error" && x.state != "switching")
-            .unwrap_or(false)
+            .filter(|x| matches!(x.state, EngineState::Starting | EngineState::Ready))
+            .filter(|x| x.low_memory == low_memory && x.models_dir == models_dir)
+            .map(|x| x.id)
     }
 
     /// Start one ComfyUI per GPU in `gpus` (normal mode). Emits `engine-state` events.
+    /// A GPU whose engine is starting, ready or being switched is left alone; a failed one gets a new one.
     pub fn start(&self, app: &AppHandle, gpus: &[Gpu], models_dir: &str) -> Result<(), String> {
         if gpus.is_empty() {
             return Err("No GPU selected. Pick at least one supported GPU in Settings.".into());
         }
         for g in gpus {
-            // Also skips a GPU whose engine is being switched (placeholder entry).
-            if self.has_entry(g.index) {
-                continue;
-            }
-            self.start_one(app, g, models_dir, false)?;
+            // Check and insert under one lock, so two calls cannot start two engines for one GPU.
+            let started = {
+                let mut map = self.engines.lock().unwrap();
+                if !needs_start(&map, g.index) {
+                    continue;
+                }
+                self.start_one(&mut map, app, g, models_dir, false)
+            };
+            self.report_start(app, g.index, started)?;
         }
         Ok(())
     }
 
-    fn start_one(&self, app: &AppHandle, g: &Gpu, models_dir: &str, low_memory: bool) -> Result<(), String> {
+    fn report_start(&self, app: &AppHandle, gpu: u32, started: Result<EngineRef, String>) -> Result<EngineRef, String> {
+        match &started {
+            Ok(r) => emit_state(app, gpu, "starting", r.port, None),
+            Err(e) => emit_state(app, gpu, "error", 0, Some(e)),
+        }
+        started
+    }
+
+    fn start_one(
+        &self,
+        map: &mut HashMap<u32, Entry>,
+        app: &AppHandle,
+        g: &Gpu,
+        models_dir: &str,
+        low_memory: bool,
+    ) -> Result<EngineRef, String> {
         let engine_dir = settings::engine_dir();
-        let yaml = write_extra_model_paths(models_dir).map_err(|e| format!("cannot write model paths: {e}"))?;
+        let yaml = write_extra_model_paths(g.index, models_dir).map_err(|e| format!("cannot write model paths: {e}"))?;
         let port = free_port().map_err(|e| e.to_string())?;
         let cpu = g.backend == "cpu";
-        let env = device_env(&g.backend, g.device_index);
+        let env = device_env(&g.backend, g.device_index, g.cuda_uuid.as_deref());
         let log = settings::logs_dir().join(format!("engine-{}.log", g.index));
         let out = settings::tmp_dir().join(format!("out-{}", g.index));
-        let child = match spawn_comfy(&engine_dir, port, Some(&yaml), &out, cpu, low_memory, &env, &log) {
-            Ok(c) => c,
-            Err(e) => {
-                emit_state(app, g.index, "error", port, Some(&e));
-                return Err(e);
-            }
-        };
+        let child = spawn_comfy(&engine_dir, port, Some(&yaml), &out, cpu, low_memory, &env, &log)?;
+        let (app, gpu) = (app.clone(), g.index);
+        let emit = move |state: &str, message: Option<&str>| emit_state(&app, gpu, state, port, message);
+        Ok(self.launch(map, gpu, port, child, log, low_memory, models_dir, emit))
+    }
+
+    /// Enter a freshly spawned process as this GPU's engine and supervise it.
+    fn launch(
+        &self,
+        map: &mut HashMap<u32, Entry>,
+        gpu: u32,
+        port: u16,
+        child: Child,
+        log: PathBuf,
+        low_memory: bool,
+        models_dir: &str,
+        emit: impl Fn(&str, Option<&str>) + Send + 'static,
+    ) -> EngineRef {
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst) + 1;
         let (tx, rx) = oneshot::channel::<()>();
-        self.engines.lock().unwrap().insert(
-            g.index,
-            Entry { state: "starting".into(), port, stop: Some(tx), pid: child.id(), low_memory },
+        let pid = child.id();
+        // The supervisor needs the map lock (held by the caller) before it can change anything.
+        let task = tokio::spawn(supervise(self.engines.clone(), gpu, id, port, child, rx, log, emit));
+        map.insert(
+            gpu,
+            Entry {
+                id,
+                state: EngineState::Starting,
+                port,
+                stop: Some(tx),
+                task: Some(task),
+                pid,
+                low_memory,
+                models_dir: models_dir.to_string(),
+            },
         );
-        emit_state(app, g.index, "starting", port, None);
-        self.supervise(app.clone(), g.index, port, child, rx, log);
-        Ok(())
+        EngineRef { id, port }
     }
 
-    fn has_entry(&self, gpu_index: u32) -> bool {
-        self.engines.lock().unwrap().contains_key(&gpu_index)
-    }
-
-    /// Make sure this GPU's engine runs in the mode the next job needs, and is ready.
-    /// Wrong mode (or failed) = stop it and start it again with / without the low-memory flags.
+    /// Make sure this GPU's engine runs in the mode (and with the models folder) the next job needs,
+    /// and is ready. Otherwise (or if it failed) = stop it and start it again.
     /// The caller must hold the GPU's reservation (`JobManager::lock_gpu`) and have made sure no job
     /// is running on this GPU. The caller must also have checked that this GPU may run the engine
     /// (`engine::engine_gpus`).
-    pub async fn ensure_mode(&self, app: &AppHandle, g: &Gpu, models_dir: &str, low_memory: bool) -> Result<(), String> {
-        if !self.has_engine(g.index, low_memory) {
-            self.stop_gpu(app, g.index, low_memory).await;
-            if let Err(e) = self.start_one(app, g, models_dir, low_memory) {
-                // Drop the placeholder, or this GPU could never start again.
-                self.engines.lock().unwrap().remove(&g.index);
-                return Err(e);
+    pub async fn ensure_mode(
+        &self,
+        app: &AppHandle,
+        g: &Gpu,
+        models_dir: &str,
+        low_memory: bool,
+    ) -> Result<EngineRef, String> {
+        let id = match self.usable(g.index, low_memory, models_dir) {
+            Some(id) => id,
+            None => {
+                let hold = self.stop_gpu(app, g.index, low_memory, models_dir).await;
+                let started = {
+                    let mut map = self.engines.lock().unwrap();
+                    if map.get(&g.index).map(|e| e.id) != Some(hold) {
+                        return Err("The engines were stopped. Try again.".into());
+                    }
+                    let started = self.start_one(&mut map, app, g, models_dir, low_memory);
+                    if started.is_err() {
+                        // Drop the placeholder, or this GPU could never start again.
+                        map.remove(&g.index);
+                    }
+                    started
+                };
+                self.report_start(app, g.index, started)?.id
             }
-        }
+        };
         let start = Instant::now();
         loop {
-            let state = self.engines.lock().unwrap().get(&g.index).map(|e| e.state.clone());
-            match state.as_deref() {
-                Some("ready") => return Ok(()),
-                Some("error") | None => {
+            let now = self.engines.lock().unwrap().get(&g.index).filter(|e| e.id == id).map(|e| (e.state, e.port));
+            match now {
+                Some((EngineState::Ready, port)) => return Ok(EngineRef { id, port }),
+                Some((EngineState::Starting, _)) => {}
+                _ => {
                     let log = settings::logs_dir().join(format!("engine-{}.log", g.index));
                     return Err(format!(
                         "The engine did not start{}.\n{}",
@@ -404,7 +593,6 @@ impl Runner {
                         log_tail(&log, 8)
                     ));
                 }
-                _ => {}
             }
             if start.elapsed() > READY_TIMEOUT + Duration::from_secs(30) {
                 return Err("The engine took too long to start.".into());
@@ -413,116 +601,65 @@ impl Runner {
         }
     }
 
-    /// Swap this GPU's entry for a "switching" placeholder in ONE step (under the lock) and hand back
-    /// the old engine's stop signal, pid and port. While the placeholder is there, `start` and
-    /// `start_engines` see an entry and leave the GPU alone.
-    fn begin_switch(&self, gpu_index: u32, new_low_memory: bool) -> Option<(Option<oneshot::Sender<()>>, Option<u32>, u16)> {
-        let mut map = self.engines.lock().unwrap();
+    /// Swap this GPU's entry for a Switching placeholder in ONE step (under the lock) and hand back
+    /// the placeholder's id and the old entry. While the placeholder is there, `start` leaves the GPU alone.
+    fn begin_switch(&self, gpu_index: u32, low_memory: bool, models_dir: &str) -> (u64, Option<Entry>) {
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst) + 1;
         let placeholder = Entry {
-            state: "switching".into(),
+            id,
+            state: EngineState::Switching,
             port: 0,
             stop: None,
+            task: None,
             pid: None,
-            low_memory: new_low_memory,
+            low_memory,
+            models_dir: models_dir.to_string(),
         };
-        map.insert(gpu_index, placeholder).map(|mut old| (old.stop.take(), old.pid, old.port))
+        (id, self.engines.lock().unwrap().insert(gpu_index, placeholder))
     }
 
-    /// Stop one GPU's engine (whole process tree). The GPU stays reserved by a placeholder entry
-    /// until `start_one` replaces it.
-    async fn stop_gpu(&self, app: &AppHandle, gpu_index: u32, new_low_memory: bool) {
-        if let Some((tx, pid, port)) = self.begin_switch(gpu_index, new_low_memory) {
-            if let Some(tx) = tx {
+    /// Stop one GPU's engine (whole process tree) and wait until it is gone. The GPU stays reserved by
+    /// a placeholder entry (returned id) until the caller starts the new engine.
+    async fn stop_gpu(&self, app: &AppHandle, gpu_index: u32, low_memory: bool, models_dir: &str) -> u64 {
+        let (hold, old) = self.begin_switch(gpu_index, low_memory, models_dir);
+        if let Some(mut old) = old {
+            if let Some(tx) = old.stop.take() {
                 let _ = tx.send(());
             }
-            if let Some(pid) = pid {
-                kill_tree(pid).await;
+            if let Some(task) = old.task.take() {
+                let _ = tokio::time::timeout(Duration::from_secs(30), task).await;
             }
-            emit_state(app, gpu_index, "stopped", port, None);
+            emit_state(app, gpu_index, "stopped", old.port, None);
             // Give Windows a moment to give the video memory back.
             tokio::time::sleep(Duration::from_millis(1500)).await;
         }
-    }
-
-    fn supervise(&self, app: AppHandle, gpu: u32, port: u16, mut child: Child, mut stop_rx: oneshot::Receiver<()>, log: PathBuf) {
-        let engines = self.engines.clone();
-        tokio::spawn(async move {
-            // The engine of a GPU can be replaced (mode change): only touch the entry of this port.
-            let set = |state: &str| {
-                if let Some(e) = engines.lock().unwrap().get_mut(&gpu) {
-                    if e.port == port {
-                        e.state = state.to_string();
-                    }
-                }
-            };
-            // A replaced or stopped engine stays silent: its events would hide the new engine's state.
-            let current = || engines.lock().unwrap().get(&gpu).map(|e| e.port == port).unwrap_or(false);
-            let ready = wait_ready(port, READY_TIMEOUT, || true);
-            tokio::pin!(ready);
-            let mut is_ready = false;
-            loop {
-                tokio::select! {
-                    r = &mut ready, if !is_ready => {
-                        match r {
-                            Ok(_) => {
-                                is_ready = true;
-                                set("ready");
-                                if current() { emit_state(&app, gpu, "ready", port, None); }
-                            }
-                            Err(e) => {
-                                let msg = format!("{e}\n{}", log_tail(&log, 12));
-                                set("error");
-                                if current() { emit_state(&app, gpu, "error", port, Some(&msg)); }
-                                if let Some(pid) = child.id() { kill_tree(pid).await; }
-                                let _ = child.kill().await;
-                                break;
-                            }
-                        }
-                    }
-                    st = child.wait() => {
-                        let code = st.ok().and_then(|s| s.code());
-                        let msg = format!(
-                            "ComfyUI stopped (exit code {}). Log: {}\n{}",
-                            code.map(|c| c.to_string()).unwrap_or_else(|| "?".into()),
-                            log.display(),
-                            log_tail(&log, 12)
-                        );
-                        set("error");
-                        if current() { emit_state(&app, gpu, "error", port, Some(&msg)); }
-                        break;
-                    }
-                    _ = &mut stop_rx => {
-                        if let Some(pid) = child.id() { kill_tree(pid).await; }
-                        let _ = child.kill().await;
-                        // `stop_gpu` / `stop_all` already removed the entry and emitted "stopped".
-                        return;
-                    }
-                }
-            }
-            // Failed engines stay listed as "error" until stop_all / the next start clears them.
-        });
+        hold
     }
 
     /// Stop all engines (kills the whole process tree). Emits `engine-state` "stopped".
     pub fn stop_all(&self, app: Option<&AppHandle>) {
-        let mut map = self.engines.lock().unwrap();
-        let keys: Vec<u32> = map.keys().cloned().collect();
-        for k in keys {
-            if let Some(mut e) = map.remove(&k) {
-                if let Some(tx) = e.stop.take() {
-                    let _ = tx.send(());
-                }
+        let mut stopped = Vec::new();
+        {
+            let mut map = self.engines.lock().unwrap();
+            for (gpu, mut e) in map.drain() {
+                // Synchronous, because this also runs at app exit. The pid is still ours: the
+                // supervisor cannot let go of the process while we hold the map lock.
                 if let Some(pid) = e.pid {
-                    // Synchronous best effort, also used at app exit.
                     let _ = crate::util::hidden_std_command("taskkill")
                         .args(["/PID", &pid.to_string(), "/T", "/F"])
                         .stdout(std::process::Stdio::null())
                         .stderr(std::process::Stdio::null())
                         .status();
                 }
-                if let Some(app) = app {
-                    emit_state(app, k, "stopped", e.port, None);
+                if let Some(tx) = e.stop.take() {
+                    let _ = tx.send(());
                 }
+                stopped.push((gpu, e.port));
+            }
+        }
+        if let Some(app) = app {
+            for (gpu, port) in stopped {
+                emit_state(app, gpu, "stopped", port, None);
             }
         }
     }
@@ -540,6 +677,7 @@ mod tests {
         assert!(a.windows(2).any(|w| w[0] == "--port" && w[1] == "8190"));
         assert!(a.iter().any(|s| s == "--extra-model-paths-config"));
         assert!(a.iter().any(|s| s == "--output-directory"));
+        assert!(a.iter().any(|s| s == "--disable-metadata"), "the prompt must not be inside the video");
         assert!(!a.iter().any(|s| s == "--cpu"));
         let c = build_args(1, None, Path::new("o"), true, false);
         assert!(c.iter().any(|s| s == "--cpu"));
@@ -559,46 +697,120 @@ mod tests {
         assert!(low.windows(2).any(|w| w[0] == "--port" && w[1] == "1"));
     }
 
-    fn fake_entry(low_memory: bool, state: &str, port: u16) -> Entry {
-        Entry { state: state.into(), port, stop: None, pid: Some(4242), low_memory }
+    const MD: &str = "D:\\models";
+
+    fn fake_entry(low_memory: bool, state: EngineState, id: u64) -> Entry {
+        Entry { id, state, port: 8190, stop: None, task: None, pid: None, low_memory, models_dir: MD.into() }
+    }
+
+    fn put(r: &Runner, gpu: u32, e: Entry) {
+        r.engines.lock().unwrap().insert(gpu, e);
+    }
+
+    fn start_needed(r: &Runner, gpu: u32) -> bool {
+        needs_start(&r.engines.lock().unwrap(), gpu)
+    }
+
+    #[test]
+    fn a_failed_engine_is_replaced_and_a_live_one_is_not() {
+        let r = Runner::new();
+        assert!(start_needed(&r, 0), "no engine yet");
+        for state in [EngineState::Starting, EngineState::Ready, EngineState::Switching] {
+            put(&r, 0, fake_entry(false, state, 1));
+            assert!(!start_needed(&r, 0), "{state:?} must be left alone");
+        }
+        put(&r, 0, fake_entry(false, EngineState::Failed, 1));
+        assert!(start_needed(&r, 0), "after a crash the GPU must get a new engine");
+        assert!(!r.is_mode(0, false, MD));
+        assert!(!r.is_alive(0, 1));
+    }
+
+    #[test]
+    fn an_engine_is_only_reused_with_the_same_flags_and_models_folder() {
+        let r = Runner::new();
+        put(&r, 0, fake_entry(false, EngineState::Ready, 7));
+        assert!(r.is_mode(0, false, MD));
+        assert!(!r.is_mode(0, true, MD));
+        assert!(!r.is_mode(0, false, "E:\\models"), "the folder was changed in Settings");
+        assert!(r.is_alive(0, 7));
+        assert!(!r.is_alive(0, 6), "a newer engine is not the job's engine");
+        assert!(!r.is_alive(1, 7));
     }
 
     #[test]
     fn switching_keeps_the_gpu_reserved_so_start_engines_cannot_double_start() {
         let r = Runner::new();
-        assert!(!r.has_entry(0));
-        assert!(r.begin_switch(0, true).is_none());
-        // Placeholder: `start` would skip this GPU, and it is neither ready nor in a usable mode.
-        assert!(r.has_entry(0));
-        assert_eq!(r.ready_port(0), None);
-        assert!(!r.is_mode(0, true));
-        assert!(!r.is_mode(0, false));
-        // An old engine: its pid, port and stop signal are handed back and the entry is replaced at once.
-        r.engines.lock().unwrap().insert(1, fake_entry(false, "ready", 8190));
-        assert!(r.is_mode(1, false) && !r.is_mode(1, true));
-        let (tx, pid, port) = r.begin_switch(1, true).unwrap();
-        assert!(tx.is_none());
-        assert_eq!((pid, port), (Some(4242), 8190));
-        assert!(r.has_entry(1), "no gap between stop and start");
-        assert_eq!(r.ready_port(1), None);
+        let (hold, old) = r.begin_switch(0, true, MD);
+        assert!(old.is_none() && hold > 0);
+        // Placeholder: `start` would skip this GPU, and it is neither alive nor in a usable mode.
+        assert!(!start_needed(&r, 0));
+        assert!(!r.is_alive(0, hold));
+        assert!(!r.is_mode(0, true, MD));
+        assert!(!r.is_mode(0, false, MD));
+        // An old engine is handed back and the entry is replaced at once.
+        put(&r, 1, fake_entry(false, EngineState::Ready, 99));
+        let (_, old) = r.begin_switch(1, true, MD);
+        assert_eq!(old.unwrap().id, 99);
+        assert!(!start_needed(&r, 1), "no gap between stop and start");
+        assert!(!r.is_alive(1, 99));
         // The failed-start cleanup path removes the placeholder, and then the GPU can start again.
         r.engines.lock().unwrap().remove(&1);
-        assert!(!r.has_entry(1));
+        assert!(start_needed(&r, 1));
     }
 
-    #[test]
-    fn failed_engine_is_not_in_any_mode() {
+    /// A stand-in for ComfyUI: any program that runs for a while (or exits at once).
+    fn fake_process(args: &[&str]) -> Child {
+        let mut c = hidden_command("cmd");
+        c.args(args).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).kill_on_drop(true);
+        c.spawn().unwrap()
+    }
+
+    fn launch_fake(r: &Runner, child: Child, events: Arc<Mutex<Vec<String>>>) -> EngineRef {
+        let port = free_port().unwrap();
+        let mut map = r.engines.lock().unwrap();
+        let emit = move |state: &str, _: Option<&str>| events.lock().unwrap().push(state.to_string());
+        r.launch(&mut map, 0, port, child, PathBuf::from("no-such.log"), false, MD, emit)
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_crashed_engine_is_failed_and_its_pid_is_forgotten() {
         let r = Runner::new();
-        r.engines.lock().unwrap().insert(0, fake_entry(true, "error", 1));
-        assert!(!r.is_mode(0, true));
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let engine = launch_fake(&r, fake_process(&["/C", "exit 3"]), events.clone());
+        let task = r.engines.lock().unwrap().get_mut(&0).unwrap().task.take().unwrap();
+        tokio::time::timeout(Duration::from_secs(20), task).await.unwrap().unwrap();
+        {
+            let map = r.engines.lock().unwrap();
+            let e = map.get(&0).unwrap();
+            assert_eq!(e.state, EngineState::Failed);
+            assert_eq!(e.pid, None, "nothing may taskkill this number again");
+        }
+        assert!(!r.is_alive(0, engine.id));
+        assert!(start_needed(&r, 0));
+        assert_eq!(*events.lock().unwrap(), vec!["error".to_string()]);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn stop_all_ends_the_process_and_stays_silent() {
+        let r = Runner::new();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        launch_fake(&r, fake_process(&["/C", "ping -n 60 127.0.0.1"]), events.clone());
+        let task = r.engines.lock().unwrap().get_mut(&0).unwrap().task.take().unwrap();
+        r.stop_all(None);
+        assert!(r.engines.lock().unwrap().is_empty());
+        tokio::time::timeout(Duration::from_secs(20), task).await.unwrap().unwrap();
+        assert!(events.lock().unwrap().is_empty(), "no error event for a stopped engine");
     }
 
     #[test]
     fn device_env_per_backend() {
-        assert!(device_env("cuda", 1).contains(&("CUDA_VISIBLE_DEVICES".into(), "1".into())));
-        assert_eq!(device_env("rocm", 0), vec![("HIP_VISIBLE_DEVICES".to_string(), "0".to_string())]);
-        assert_eq!(device_env("xpu", 2), vec![("ZE_AFFINITY_MASK".to_string(), "2".to_string())]);
-        assert!(device_env("cpu", 0).is_empty());
+        assert!(device_env("cuda", 1, None).contains(&("CUDA_VISIBLE_DEVICES".into(), "1".into())));
+        assert!(device_env("cuda", 1, Some("GPU-ab-12")).contains(&("CUDA_VISIBLE_DEVICES".into(), "GPU-ab-12".into())));
+        assert_eq!(device_env("rocm", 0, None), vec![("HIP_VISIBLE_DEVICES".to_string(), "0".to_string())]);
+        assert_eq!(device_env("xpu", 2, None), vec![("ZE_AFFINITY_MASK".to_string(), "2".to_string())]);
+        assert!(device_env("cpu", 0, None).is_empty());
     }
 
     #[test]

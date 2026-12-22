@@ -97,6 +97,13 @@ pub async fn install_engine(app: AppHandle, state: State<'_, AppState>) -> Resul
     let hw = detect().await?;
     let s = load_settings().await?;
     let plan = engine::plan_from_gpus(&hw.gpus, &s.gpu_indices)?;
+    // Setup replaces files that a running engine holds open (another card = another PyTorch).
+    if !state.engine.is_running() && !state.engine.status(&settings::engine_dir(), Ok(&plan)).installed {
+        if state.jobs.any_running() {
+            return Err("A video is being made. Wait for it (or press Stop), then run the setup.".into());
+        }
+        state.runner.stop_all(Some(&app));
+    }
     state.engine.start_install(app, state.client.clone(), plan)
 }
 
@@ -107,7 +114,16 @@ pub async fn get_catalog(state: State<'_, AppState>) -> Result<Value, String> {
     let s = load_settings().await?;
     let models_dir = PathBuf::from(&s.models_dir);
     let ssd = hardware::path_on_ssd(&hw.disks, &models_dir);
-    tokio::task::spawn_blocking(move || catalog::annotate(&cat, &hw.gpus, hw.ram_gb, &models_dir, ssd, source))
+    // The model's fit and version: only the cards that will run it. With no usable card at all, every
+    // card, so the reason can say what is wrong with each.
+    let mut in_use = match engine::plan_from_gpus(&hw.gpus, &s.gpu_indices) {
+        Ok(plan) => engine::engine_gpus(&hw.gpus, &s.gpu_indices, &plan.backend),
+        Err(_) => Vec::new(),
+    };
+    if in_use.is_empty() {
+        in_use = hw.gpus.clone();
+    }
+    tokio::task::spawn_blocking(move || catalog::annotate(&cat, &hw.gpus, &in_use, hw.ram_gb, &models_dir, ssd, source))
         .await
         .map_err(|e| e.to_string())
 }
@@ -132,6 +148,7 @@ pub async fn cancel_download(state: State<'_, AppState>, model_id: String) -> Re
     Ok(())
 }
 
+/// Remove an installed model, or what a cancelled or failed download left of one.
 #[tauri::command]
 pub async fn delete_model(state: State<'_, AppState>, model_id: String) -> Result<(), String> {
     let s = load_settings().await?;
@@ -153,7 +170,6 @@ pub async fn start_engines(app: AppHandle, state: State<'_, AppState>) -> Result
     let hw = detect().await?;
     let s = load_settings().await?;
     let plan = engine::plan_from_gpus(&hw.gpus, &s.gpu_indices)?;
-/// Remove an installed model, or what a cancelled or failed download left of one.
     let status = state.engine.status(&settings::engine_dir(), Ok(&plan));
     if !status.installed {
         return Err("The engine is not installed yet. Finish the setup first.".into());
@@ -170,7 +186,7 @@ pub async fn stop_engines(app: AppHandle, state: State<'_, AppState>) -> Result<
 
 #[tauri::command]
 pub async fn generate(app: AppHandle, state: State<'_, AppState>, job: Job) -> Result<String, String> {
-    let (cat, _) = state.catalog(false).await?;
+    let (cat, source) = state.catalog(false).await?;
     let s = load_settings().await?;
     let model = cat
         .models
@@ -188,8 +204,12 @@ pub async fn generate(app: AppHandle, state: State<'_, AppState>, job: Job) -> R
         .find(|v| v.id == installed)
         .cloned()
         .ok_or_else(|| "The downloaded version is no longer in the catalog. Download it again.".to_string())?;
+    // The catalog's workflow loads the catalog's files.
+    if !downloads::files_present(&models_dir, &variant) {
+        return Err(format!("{} has been updated. Open Models and press Install to download the new files.", model.name));
+    }
     // 1. Everything that needs no engine is checked first: a bad job must never restart a ready engine.
-    let prepared = jobs::prepare_job(&state.client, &model, &variant, &job).await?;
+    let prepared = jobs::prepare_job(&state.client, &model, &variant, &job, source == "remote").await?;
     // 2. This GPU must be allowed to run the engine (same rules as start_engines).
     let plan = engine::plan_from_gpus(&hw.gpus, &s.gpu_indices)?;
     if !state.engine.status(&settings::engine_dir(), Ok(&plan)).installed {
@@ -207,16 +227,16 @@ pub async fn generate(app: AppHandle, state: State<'_, AppState>, job: Job) -> R
     // Then this GPU's engine must run with the low-memory flags (and without them for normal models).
     let ssd = hardware::path_on_ssd(&hw.disks, &models_dir);
     let low_memory = catalog::variant_low_memory(&variant, &gpu, hw.ram_gb, ssd);
-    if !state.runner.is_mode(gpu.index, low_memory) && state.jobs.running_on(gpu.index) {
+    if !state.runner.is_mode(gpu.index, low_memory, &s.models_dir) && state.jobs.running_on(gpu.index) {
         return Err(
-            "A video is still being made on this GPU. This one needs the engine in a different mode, so wait until the first one is done."
+            "A video is still being made on this GPU. This one needs the engine restarted (another mode or models folder), so wait until the first one is done."
                 .into(),
         );
     }
-    state.runner.ensure_mode(&app, &gpu, &s.models_dir, low_memory).await?;
+    let engine = state.runner.ensure_mode(&app, &gpu, &s.models_dir, low_memory).await?;
     state
         .jobs
-        .start(app, state.client.clone(), &state.runner, model, s, job, prepared)
+        .start(app, state.client.clone(), state.runner.clone(), engine, model, s, job, prepared)
         .await
 }
 

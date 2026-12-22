@@ -30,7 +30,19 @@ pub fn run() {
         selftest::attach_console();
         context.config_mut().app.windows.clear();
     }
-    let app = tauri::Builder::default()
+    let mut builder = tauri::Builder::default();
+    // One copy only: two would share the engine folder, the .part files and the GPU. Must be the first
+    // plugin. Not for --selftest: a second copy just exits with code 0, which would read as a pass.
+    if selftest.is_none() {
+        builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            if let Some(w) = app.get_webview_window("main") {
+                let _ = w.unminimize();
+                let _ = w.show();
+                let _ = w.set_focus();
+            }
+        }));
+    }
+    let app = builder
         .plugin(tauri_plugin_dialog::init())
         .manage(commands::AppState::new())
         .setup(move |app| {

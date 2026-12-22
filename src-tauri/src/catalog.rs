@@ -295,12 +295,27 @@ pub fn variant_low_memory(v: &Variant, gpu: &Gpu, ram_gb: f64, models_on_ssd: bo
 }
 
 /// The catalog the UI gets: every model plus fit, reason, chosen_variant, installed, download_gb, low_memory.
+/// `in_use`: the GPUs that run engines (`engine::engine_gpus`); the model's own fit and chosen version
+/// come from these only, `fit_per_gpu` lists every GPU.
 /// `models_on_ssd`: the models folder is on an SSD (see `hardware::path_on_ssd`).
-pub fn annotate(cat: &Catalog, gpus: &[Gpu], ram_gb: f64, models_dir: &Path, models_on_ssd: bool, source: &str) -> Value {
+pub fn annotate(
+    cat: &Catalog,
+    gpus: &[Gpu],
+    in_use: &[Gpu],
+    ram_gb: f64,
+    models_dir: &Path,
+    models_on_ssd: bool,
+    source: &str,
+) -> Value {
     let mut models = Vec::new();
     for m in &cat.models {
-        let (fit, per) = fit_model(m, gpus, ram_gb, models_on_ssd);
-        let installed_variant = crate::downloads::installed_variant(models_dir, &m.id);
+        let (fit, _) = fit_model(m, in_use, ram_gb, models_on_ssd);
+        let (_, per) = fit_model(m, gpus, ram_gb, models_on_ssd);
+        // A version whose files the catalog has changed since counts as not installed: Install then
+        // fetches what is missing.
+        let installed_variant = crate::downloads::installed_variant(models_dir, &m.id).filter(|id| {
+            m.variants.iter().find(|v| &v.id == id).map(|v| crate::downloads::files_present(models_dir, v)).unwrap_or(true)
+        });
         let chosen = fit.variant.clone();
         // Size shown on the card: the chosen variant, or the lightest one when nothing fits.
         let size_variant = chosen
@@ -319,7 +334,10 @@ pub fn annotate(cat: &Catalog, gpus: &[Gpu], ram_gb: f64, models_dir: &Path, mod
                 _ => f.low_memory,
             })
             .collect();
-        let low_memory = if installed_v.is_some() { per_low.iter().any(|x| *x) } else { fit.low_memory };
+        let low_memory = match installed_v {
+            Some(v) => in_use.iter().any(|g| variant_low_memory(v, g, ram_gb, models_on_ssd)),
+            None => fit.low_memory,
+        };
         let mut v = serde_json::to_value(m).unwrap_or(Value::Null);
         if let Value::Object(o) = &mut v {
             o.insert("fit".into(), json!(fit.fit));
@@ -405,20 +423,42 @@ pub async fn load(client: &reqwest::Client) -> Result<(Catalog, &'static str), S
     Ok((parse_catalog(&text)?, "bundled"))
 }
 
-/// Workflow template text. Bundled folder first; then the remote catalog's folder.
-pub async fn load_workflow(client: &reqwest::Client, rel: &str) -> Result<Value, String> {
-    if rel.contains("..") {
+/// Workflow template. It must come from the same place as the catalog that names it: with the remote
+/// catalog the remote folder comes first and the bundled copy is the fallback (offline, 404, broken
+/// file); with the bundled catalog it is the other way round.
+pub async fn load_workflow(client: &reqwest::Client, rel: &str, remote_catalog: bool) -> Result<Value, String> {
+    load_workflow_from(client, &remote_url(), bundled_dir().as_deref(), rel, remote_catalog).await
+}
+
+async fn load_workflow_from(
+    client: &reqwest::Client,
+    catalog_url: &str,
+    bundled: Option<&Path>,
+    rel: &str,
+    remote_catalog: bool,
+) -> Result<Value, String> {
+    // A relative path below the catalog's own folder, nothing a URL could read differently.
+    if rel.contains("..") || rel.contains(['%', ':', '\\']) || rel.starts_with('/') {
         return Err("bad workflow path".into());
     }
-    if let Some(dir) = bundled_dir() {
-        let p = dir.join(rel);
-        if p.is_file() {
-            let t = std::fs::read_to_string(&p).map_err(|e| e.to_string())?;
-            return serde_json::from_str(&t).map_err(|e| format!("workflow {rel} is not valid JSON: {e}"));
+    let local = bundled.map(|d| d.join(rel)).filter(|p| p.is_file()).map(|p| {
+        let t = std::fs::read_to_string(&p).map_err(|e| e.to_string())?;
+        serde_json::from_str::<Value>(&t).map_err(|e| format!("workflow {rel} is not valid JSON: {e}"))
+    });
+    if !remote_catalog {
+        if let Some(wf) = local {
+            return wf;
         }
+        return fetch_workflow(client, catalog_url, rel).await;
     }
-    let url = remote_url();
-    let base = url.rsplit_once('/').map(|x| x.0).unwrap_or(&url);
+    match fetch_workflow(client, catalog_url, rel).await {
+        Ok(wf) => Ok(wf),
+        Err(e) => local.unwrap_or(Err(e)),
+    }
+}
+
+async fn fetch_workflow(client: &reqwest::Client, catalog_url: &str, rel: &str) -> Result<Value, String> {
+    let base = catalog_url.rsplit_once('/').map(|x| x.0).unwrap_or(catalog_url);
     let resp = client
         .get(format!("{base}/{rel}"))
         .timeout(Duration::from_secs(15))
@@ -428,7 +468,14 @@ pub async fn load_workflow(client: &reqwest::Client, rel: &str) -> Result<Value,
     if !resp.status().is_success() {
         return Err(format!("workflow {rel} not found (HTTP {})", resp.status().as_u16()));
     }
-    resp.json().await.map_err(|e| format!("workflow {rel} is not valid JSON: {e}"))
+    let wf: Value = resp.json().await.map_err(|e| format!("workflow {rel} is not valid JSON: {e}"))?;
+    let nodes_ok = wf
+        .as_object()
+        .is_some_and(|o| !o.is_empty() && o.values().all(|n| n.get("class_type").is_some_and(Value::is_string)));
+    if !nodes_ok {
+        return Err(format!("workflow {rel} is not a ComfyUI workflow"));
+    }
+    Ok(wf)
 }
 
 #[cfg(test)]
@@ -477,6 +524,7 @@ mod tests {
             note: "not supported".into(),
             device_index: index,
             gfx: None,
+            cuda_uuid: None,
         }
     }
 
@@ -652,14 +700,14 @@ mod tests {
         let cat = Catalog { version: 1, models: vec![m] };
         let dir = tempfile::tempdir().unwrap();
         // HDD, 12 GB card: nothing fits, so there is no chosen variant. The card must still show 12 GB.
-        let v = annotate(&cat, &[gpu(0, 12.0, "cuda", true)], 31.8, dir.path(), false, "bundled");
+        let v = annotate(&cat, &[gpu(0, 12.0, "cuda", true)], &[gpu(0, 12.0, "cuda", true)], 31.8, dir.path(), false, "bundled");
         let m0 = &v["models"][0];
         assert_eq!(m0["fit"], "no");
         assert!(m0["chosen_variant"].is_null());
         assert_eq!(m0["download_gb"].as_f64(), Some(12.0));
         assert_eq!(m0["blocker"], "vram");
         // No GPU at all: still the real size, not 0.
-        let v = annotate(&cat, &[], 31.8, dir.path(), false, "bundled");
+        let v = annotate(&cat, &[], &[], 31.8, dir.path(), false, "bundled");
         assert_eq!(v["models"][0]["download_gb"].as_f64(), Some(12.0));
     }
 
@@ -668,12 +716,12 @@ mod tests {
         let cat = Catalog { version: 1, models: vec![big_ram_model(40)] };
         let dir = tempfile::tempdir().unwrap();
         let gpus = [gpu(0, 16.0, "cuda", true)];
-        let v = annotate(&cat, &gpus, 31.8, dir.path(), true, "bundled");
+        let v = annotate(&cat, &gpus, &gpus, 31.8, dir.path(), true, "bundled");
         let m0 = &v["models"][0];
         assert_eq!((m0["fit"].as_str(), m0["low_memory"].as_bool()), (Some("slow"), Some(true)));
         assert_eq!(m0["download_gb"].as_f64(), Some(40.0));
         assert_eq!(m0["fit_per_gpu"][0]["low_memory"], true);
-        let v = annotate(&cat, &gpus, 31.8, dir.path(), false, "bundled");
+        let v = annotate(&cat, &gpus, &gpus, 31.8, dir.path(), false, "bundled");
         assert_eq!((v["models"][0]["fit"].as_str(), v["models"][0]["low_memory"].as_bool()), (Some("no"), Some(false)));
         assert_eq!(v["models"][0]["blocker"], "ram");
     }
@@ -692,7 +740,7 @@ mod tests {
         let c = parse_catalog(text).unwrap();
         assert_eq!(c.models[0].variants[0].workflow["i2v"], "workflows/b.json");
         let dir = std::env::temp_dir();
-        let v = annotate(&c, &[gpu(0, 24.0, "cuda", true)], 64.0, &dir, false, "bundled");
+        let v = annotate(&c, &[gpu(0, 24.0, "cuda", true)], &[gpu(0, 24.0, "cuda", true)], 64.0, &dir, false, "bundled");
         let m = &v["models"][0];
         assert_eq!(m["fit"], "well");
         assert_eq!(m["chosen_variant"], "fp16");
@@ -700,6 +748,74 @@ mod tests {
         assert_eq!(m["installed"], false);
         assert_eq!(m["variants"][0]["est_seconds_5s_720p_16gb"], 234);
         assert!(parse_catalog("{\"version\":1,\"models\":[]}").is_err());
+    }
+
+    /// Answers every request with this status and body.
+    async fn serve_text(status: &'static str, body: &'static str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let out = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                let _ = sock.write_all(out.as_bytes()).await;
+            }
+        });
+        format!("http://{addr}/catalog/catalog.json")
+    }
+
+    #[tokio::test]
+    async fn workflow_comes_from_where_the_catalog_came_from() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("workflows")).unwrap();
+        std::fs::write(dir.path().join("workflows/a.json"), r#"{"1":{"class_type":"Old","inputs":{}}}"#).unwrap();
+        let bundled = Some(dir.path());
+        let client = reqwest::Client::new();
+        let new = serve_text("200 OK", r#"{"1":{"class_type":"New","inputs":{}}}"#).await;
+        let class = |w: Value| w["1"]["class_type"].as_str().unwrap().to_string();
+
+        let w = load_workflow_from(&client, &new, bundled, "workflows/a.json", true).await.unwrap();
+        assert_eq!(class(w), "New", "remote catalog: the remote workflow");
+        let w = load_workflow_from(&client, &new, bundled, "workflows/a.json", false).await.unwrap();
+        assert_eq!(class(w), "Old", "bundled catalog: the bundled workflow");
+        // A model that is only in the remote folder.
+        let w = load_workflow_from(&client, &new, bundled, "workflows/b.json", false).await.unwrap();
+        assert_eq!(class(w), "New");
+
+        // Offline, 404, broken JSON, not a workflow: the bundled copy.
+        let offline = format!("http://127.0.0.1:{}/catalog.json", crate::runner::free_port().unwrap());
+        let bad = [
+            offline,
+            serve_text("404 Not Found", "404: Not Found").await,
+            serve_text("200 OK", "{ not json").await,
+            serve_text("200 OK", "[]").await,
+        ];
+        for url in &bad {
+            let w = load_workflow_from(&client, url, bundled, "workflows/a.json", true).await.unwrap();
+            assert_eq!(class(w), "Old", "{url}");
+            assert!(load_workflow_from(&client, url, bundled, "workflows/b.json", true).await.is_err());
+        }
+        for rel in ["../a.json", "workflows/%2e%2e/a.json", "https://x/a.json", "/a.json"] {
+            assert!(load_workflow_from(&client, &new, bundled, rel, true).await.is_err(), "{rel}");
+        }
+    }
+
+    #[test]
+    fn a_card_that_is_switched_off_does_not_choose_the_version() {
+        // Needs 16 GB video memory; the PC has 24 GB and 8 GB, only the 8 GB card is in use.
+        let cat = Catalog { version: 1, models: vec![big_ram_model(1)] };
+        let dir = tempfile::tempdir().unwrap();
+        let gpus = [gpu(0, 24.0, "cuda", true), gpu(1, 8.0, "cuda", true)];
+        let v = annotate(&cat, &gpus, &gpus[1..], 64.0, dir.path(), false, "bundled");
+        let m = &v["models"][0];
+        assert_eq!((m["fit"].as_str(), m["blocker"].as_str()), (Some("no"), Some("vram")));
+        assert!(m["chosen_variant"].is_null());
+        assert_eq!(m["fit_per_gpu"].as_array().unwrap().len(), 2);
+        assert_eq!(m["fit_per_gpu"][0]["fit"], "well");
+        let v = annotate(&cat, &gpus, &gpus[..1], 64.0, dir.path(), false, "bundled");
+        assert_eq!(v["models"][0]["chosen_variant"], "big");
     }
 
     #[test]

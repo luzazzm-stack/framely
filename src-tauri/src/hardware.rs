@@ -26,6 +26,9 @@ pub struct Gpu {
     pub device_index: u32,
     /// AMD only: gfx architecture, e.g. "gfx1100".
     pub gfx: Option<String>,
+    /// NVIDIA only, and only with more than one NVIDIA card: the card's UUID from nvidia-smi, used for
+    /// CUDA_VISIBLE_DEVICES instead of `device_index` (Windows' order is not CUDA's order).
+    pub cuda_uuid: Option<String>,
 }
 
 #[derive(Serialize, Clone, Debug, PartialEq)]
@@ -54,13 +57,20 @@ pub fn force_cpu() -> bool {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct NvSmiEntry {
+    /// "GPU-xxxxxxxx-...", stable for the card.
+    pub uuid: String,
+    /// PCI device id and subsystem id, as DXGI reports them. 0 when unreadable.
+    pub device_id: u32,
+    pub subsys_id: u32,
     pub driver: String,
     pub name: String,
     pub mem_mb: u64,
 }
 
-/// Parse `nvidia-smi --query-gpu=driver_version,name,memory.total --format=csv,noheader`.
-/// Example line: `572.16, NVIDIA GeForce RTX 4090, 24564 MiB`
+const NVIDIA_SMI_QUERY: &str = "--query-gpu=uuid,pci.device_id,pci.sub_device_id,driver_version,name,memory.total";
+
+/// Parse `nvidia-smi` with `NVIDIA_SMI_QUERY` and `--format=csv,noheader`.
+/// Example line: `GPU-8f1c..., 0x268410DE, 0x40E21458, 572.16, NVIDIA GeForce RTX 4090, 24564 MiB`
 pub fn parse_nvidia_smi(text: &str) -> Vec<NvSmiEntry> {
     let mut out = Vec::new();
     for line in text.lines() {
@@ -69,24 +79,47 @@ pub fn parse_nvidia_smi(text: &str) -> Vec<NvSmiEntry> {
             continue;
         }
         let parts: Vec<&str> = line.split(',').map(|s| s.trim()).collect();
-        if parts.len() < 3 {
+        if parts.len() < 6 {
             continue;
         }
-        // Names never contain commas, but be safe: driver first, memory last, name = the middle.
-        let driver = parts[0].to_string();
+        // Names never contain commas, but be safe: name = everything between driver and memory.
+        let uuid = parts[0].to_string();
+        let hex = |s: &str| u32::from_str_radix(s.trim_start_matches("0x").trim_start_matches("0X"), 16).unwrap_or(0);
+        // nvidia-smi packs device id and vendor id (0x268410DE); the subsystem id stays whole.
+        let device_id = hex(parts[1]) >> 16;
+        let subsys_id = hex(parts[2]);
+        let driver = parts[3].to_string();
         let mem_part = parts[parts.len() - 1];
-        let name = parts[1..parts.len() - 1].join(", ");
+        let name = parts[4..parts.len() - 1].join(", ");
         let digits: String = mem_part.chars().take_while(|c| c.is_ascii_digit()).collect();
         let Ok(mem_mb) = digits.parse::<u64>() else { continue };
-        if driver.is_empty() || name.is_empty() || !driver.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false) {
+        if !uuid.starts_with("GPU-") || name.is_empty() || !driver.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false) {
             continue;
         }
-        out.push(NvSmiEntry { driver, name, mem_mb });
+        out.push(NvSmiEntry { uuid, device_id, subsys_id, driver, name, mem_mb });
     }
     out
 }
 
-fn nvidia_smi_path() -> Option<std::path::PathBuf> {
+/// Run a command and give up after `limit`. `Err` = it could not be started, `Ok(None)` = too slow.
+fn output_within(mut cmd: std::process::Command, limit: std::time::Duration) -> std::io::Result<Option<String>> {
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    let mut child = cmd.spawn()?;
+    let start = std::time::Instant::now();
+    while child.try_wait()?.is_none() {
+        if start.elapsed() > limit {
+            let _ = child.kill();
+            return Ok(None);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let out = child.wait_with_output()?;
+    Ok(Some(String::from_utf8_lossy(&out.stdout).to_string()))
+}
+
+fn run_nvidia_smi() -> Vec<NvSmiEntry> {
     let mut cands: Vec<std::path::PathBuf> = vec![std::path::PathBuf::from("nvidia-smi")];
     if let Ok(root) = std::env::var("SystemRoot") {
         cands.push(std::path::Path::new(&root).join("System32").join("nvidia-smi.exe"));
@@ -95,46 +128,88 @@ fn nvidia_smi_path() -> Option<std::path::PathBuf> {
         cands.push(std::path::Path::new(&pf).join("NVIDIA Corporation").join("NVSMI").join("nvidia-smi.exe"));
     }
     for c in cands {
-        let mut cmd = hidden_std_command(&c);
-        cmd.arg("--version")
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null());
-        if let Ok(st) = cmd.status() {
-            if st.success() {
-                return Some(c);
+        let mut cmd = hidden_std_command(c);
+        cmd.args([NVIDIA_SMI_QUERY, "--format=csv,noheader"]);
+        // Never hang the UI on a broken driver: 8 s limit, and no second try after a hang.
+        match output_within(cmd, std::time::Duration::from_secs(8)) {
+            Ok(Some(text)) => {
+                let found = parse_nvidia_smi(&text);
+                if !found.is_empty() {
+                    return found;
+                }
             }
+            Ok(None) => break,
+            Err(_) => {}
         }
     }
-    None
+    vec![]
 }
 
-fn run_nvidia_smi() -> Vec<NvSmiEntry> {
-    let Some(path) = nvidia_smi_path() else { return vec![] };
-    let mut cmd = hidden_std_command(path);
-    cmd.args([
-        "--query-gpu=driver_version,name,memory.total",
-        "--format=csv,noheader",
-    ])
-    .stdout(std::process::Stdio::piped())
-    .stderr(std::process::Stdio::null());
-    let Ok(mut child) = cmd.spawn() else { return vec![] };
-    // Never hang the UI on a broken driver: 8 s limit.
-    let start = std::time::Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) => {
-                if start.elapsed() > std::time::Duration::from_secs(8) {
-                    let _ = child.kill();
-                    return vec![];
+// ---------------------------------------------------------------- which NVIDIA card is which
+
+/// What DXGI knows about an NVIDIA adapter.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NvAdapter {
+    pub name: String,
+    pub device_id: u32,
+    pub subsys_id: u32,
+}
+
+/// The nvidia-smi entry of each adapter (same order as `adapters`), by PCI ids, else by name.
+/// Never by position: nvidia-smi lists cards in bus order, Windows lists the display's card first.
+/// Cards with equal ids and names are alike, so it does not matter which of them gets which entry.
+pub fn match_nvidia(adapters: &[NvAdapter], nv: &[NvSmiEntry]) -> Vec<Option<usize>> {
+    let mut used = vec![false; nv.len()];
+    let mut out = vec![None; adapters.len()];
+    let same_ids = |a: &NvAdapter, e: &NvSmiEntry| a.device_id != 0 && a.device_id == e.device_id && a.subsys_id == e.subsys_id;
+    let same_name = |a: &NvAdapter, e: &NvSmiEntry| e.name == a.name || a.name.contains(&e.name) || e.name.contains(&a.name);
+    let passes: [&dyn Fn(&NvAdapter, &NvSmiEntry) -> bool; 2] = [&same_ids, &same_name];
+    for matches in passes {
+        for (i, a) in adapters.iter().enumerate() {
+            if out[i].is_none() {
+                if let Some(k) = (0..nv.len()).find(|k| !used[*k] && matches(a, &nv[*k])) {
+                    used[k] = true;
+                    out[i] = Some(k);
                 }
-                std::thread::sleep(std::time::Duration::from_millis(50));
             }
-            Err(_) => return vec![],
         }
     }
-    let Ok(out) = child.wait_with_output() else { return vec![] };
-    parse_nvidia_smi(&String::from_utf8_lossy(&out.stdout))
+    // One card and one entry: they can only be each other.
+    if adapters.len() == 1 && nv.len() == 1 {
+        out[0] = Some(0);
+    }
+    out
+}
+
+/// How CUDA is told which card to use.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CudaPick {
+    /// By position (`device_index`): one NVIDIA card, or all cards alike.
+    Position,
+    /// By UUID.
+    Uuid(String),
+    /// Several different cards and no way to tell this one apart: not used.
+    Unknown,
+}
+
+pub fn cuda_picks(adapters: &[NvAdapter], nv: &[NvSmiEntry]) -> Vec<CudaPick> {
+    let n = adapters.len();
+    if n <= 1 && nv.len() <= 1 {
+        return vec![CudaPick::Position; n];
+    }
+    let found = match_nvidia(adapters, nv);
+    let alike = adapters.windows(2).all(|w| w[0] == w[1]);
+    if alike && found.iter().any(|f| f.is_none()) {
+        // Mixing UUIDs and positions could put two engines on one card.
+        return vec![CudaPick::Position; n];
+    }
+    found
+        .into_iter()
+        .map(|f| match f {
+            Some(k) => CudaPick::Uuid(nv[k].uuid.clone()),
+            None => CudaPick::Unknown,
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------- AMD gfx map
@@ -265,6 +340,7 @@ pub fn apply_force_cpu(mut gpus: Vec<Gpu>) -> Vec<Gpu> {
             note: "Dev mode (FRAMELY_FORCE_CPU=1): runs on CPU, for testing only.".into(),
             device_index: 0,
             gfx: None,
+            cuda_uuid: None,
         });
     }
     gpus
@@ -275,6 +351,8 @@ pub fn apply_force_cpu(mut gpus: Vec<Gpu>) -> Vec<Gpu> {
 struct RawAdapter {
     name: String,
     vendor_id: u32,
+    device_id: u32,
+    subsys_id: u32,
     vram_bytes: u64,
 }
 
@@ -299,6 +377,8 @@ fn enum_adapters() -> Vec<RawAdapter> {
             out.push(RawAdapter {
                 name,
                 vendor_id: desc.VendorId,
+                device_id: desc.DeviceId,
+                subsys_id: desc.SubSysId,
                 vram_bytes: desc.DedicatedVideoMemory as u64,
             });
         }
@@ -314,7 +394,13 @@ fn enum_adapters() -> Vec<RawAdapter> {
 fn build_gpus() -> Vec<Gpu> {
     let raw = enum_adapters();
     let nv = run_nvidia_smi();
-    let mut nv_used = vec![false; nv.len()];
+    let nv_adapters: Vec<NvAdapter> = raw
+        .iter()
+        .filter(|a| vendor_from_id(a.vendor_id) == "nvidia")
+        .map(|a| NvAdapter { name: a.name.clone(), device_id: a.device_id, subsys_id: a.subsys_id })
+        .collect();
+    let found = match_nvidia(&nv_adapters, &nv);
+    let picks = cuda_picks(&nv_adapters, &nv);
     let mut per_vendor: std::collections::HashMap<&'static str, u32> = Default::default();
     let mut gpus = Vec::new();
     for (i, a) in raw.iter().enumerate() {
@@ -322,27 +408,29 @@ fn build_gpus() -> Vec<Gpu> {
         let mut vram_gb = round1(a.vram_bytes as f64 / GIB);
         let mut driver: Option<String> = None;
         let mut name = a.name.clone();
+        let dev = per_vendor.entry(vendor).or_insert(0);
+        let device_index = *dev;
+        *dev += 1;
+        let mut pick = CudaPick::Position;
         if vendor == "nvidia" {
-            // Match to nvidia-smi by order among NVIDIA adapters, check the name agrees.
-            let ordinal = *per_vendor.get("nvidia").unwrap_or(&0) as usize;
-            let pick = nv
-                .iter()
-                .enumerate()
-                .find(|(k, e)| !nv_used[*k] && (e.name == a.name || a.name.contains(&e.name) || e.name.contains(&a.name)))
-                .map(|(k, _)| k)
-                .or_else(|| if ordinal < nv.len() && !nv_used[ordinal] { Some(ordinal) } else { None });
-            if let Some(k) = pick {
-                nv_used[k] = true;
+            let n = device_index as usize;
+            pick = picks[n].clone();
+            if let Some(k) = found[n] {
                 driver = Some(nv[k].driver.clone());
                 // memory.total is the real card size; DXGI can under-report.
                 vram_gb = round1(nv[k].mem_mb as f64 / 1024.0).max(vram_gb);
                 name = nv[k].name.clone();
             }
         }
-        let dev = per_vendor.entry(vendor).or_insert(0);
-        let device_index = *dev;
-        *dev += 1;
-        let (backend, supported, note, gfx) = classify(vendor, &name, vram_gb, driver.as_deref());
+        let (backend, mut supported, mut note, gfx) = classify(vendor, &name, vram_gb, driver.as_deref());
+        if pick == CudaPick::Unknown && supported {
+            supported = false;
+            note = "Framely could not tell your NVIDIA cards apart (nvidia-smi did not list this one). Update the NVIDIA driver, then restart Framely.".into();
+        }
+        let cuda_uuid = match pick {
+            CudaPick::Uuid(u) => Some(u),
+            _ => None,
+        };
         gpus.push(Gpu {
             index: i as u32,
             name,
@@ -354,6 +442,7 @@ fn build_gpus() -> Vec<Gpu> {
             note,
             device_index,
             gfx,
+            cuda_uuid,
         });
     }
     // Indexes must be dense even though software adapters were skipped.
@@ -445,6 +534,28 @@ pub fn disks() -> Vec<Disk> {
     vec![]
 }
 
+/// Free bytes (for this user) on the drive that holds `path`, which need not exist yet.
+#[cfg(windows)]
+pub fn free_bytes(path: &std::path::Path) -> Option<u64> {
+    use windows::core::PCWSTR;
+    use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    let dir = path.ancestors().find(|p| p.is_dir())?;
+    let mut wide: Vec<u16> = std::os::windows::ffi::OsStrExt::encode_wide(dir.as_os_str()).collect();
+    // A network share path needs the trailing backslash.
+    if wide.last() != Some(&(b'\\' as u16)) {
+        wide.push(b'\\' as u16);
+    }
+    wide.push(0);
+    let mut free = 0u64;
+    unsafe { GetDiskFreeSpaceExW(PCWSTR(wide.as_ptr()), Some(&mut free), None, None).ok()? };
+    Some(free)
+}
+
+#[cfg(not(windows))]
+pub fn free_bytes(_path: &std::path::Path) -> Option<u64> {
+    None
+}
+
 /// Ask Windows whether `X:` has a seek penalty (IOCTL_STORAGE_QUERY_PROPERTY,
 /// StorageDeviceSeekPenaltyProperty). No seek penalty = SSD / NVMe.
 /// Any failure (no rights, spanned volume, odd driver) = unknown = false.
@@ -534,28 +645,6 @@ fn os_string_uncached() -> String {
     let mut cmd = hidden_std_command("cmd");
     cmd.args(["/C", "ver"]);
     if let Ok(out) = cmd.output() {
-/// Free bytes (for this user) on the drive that holds `path`, which need not exist yet.
-#[cfg(windows)]
-pub fn free_bytes(path: &std::path::Path) -> Option<u64> {
-    use windows::core::PCWSTR;
-    use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
-    let dir = path.ancestors().find(|p| p.is_dir())?;
-    let mut wide: Vec<u16> = std::os::windows::ffi::OsStrExt::encode_wide(dir.as_os_str()).collect();
-    // A network share path needs the trailing backslash.
-    if wide.last() != Some(&(b'\\' as u16)) {
-        wide.push(b'\\' as u16);
-    }
-    wide.push(0);
-    let mut free = 0u64;
-    unsafe { GetDiskFreeSpaceExW(PCWSTR(wide.as_ptr()), Some(&mut free), None, None).ok()? };
-    Some(free)
-}
-
-#[cfg(not(windows))]
-pub fn free_bytes(_path: &std::path::Path) -> Option<u64> {
-    None
-}
-
         let s = String::from_utf8_lossy(&out.stdout).to_string();
         if let Some(v) = s.split("Version").nth(1) {
             let v = v.trim().trim_end_matches(']').trim().to_string();
@@ -580,24 +669,88 @@ pub fn detect() -> Hardware {
 mod tests {
     use super::*;
 
+    fn smi(uuid: &str, device_id: u32, subsys_id: u32, name: &str) -> NvSmiEntry {
+        NvSmiEntry { uuid: uuid.into(), device_id, subsys_id, driver: "572.16".into(), name: name.into(), mem_mb: 8192 }
+    }
+
+    fn adapter(name: &str, device_id: u32, subsys_id: u32) -> NvAdapter {
+        NvAdapter { name: name.into(), device_id, subsys_id }
+    }
+
     #[test]
     fn nvidia_smi_one_line() {
-        let v = parse_nvidia_smi("572.16, NVIDIA GeForce RTX 4090, 24564 MiB\n");
+        let v = parse_nvidia_smi("GPU-1a2b-3c, 0x268410DE, 0x40E21458, 572.16, NVIDIA GeForce RTX 4090, 24564 MiB\n");
         assert_eq!(
             v,
-            vec![NvSmiEntry { driver: "572.16".into(), name: "NVIDIA GeForce RTX 4090".into(), mem_mb: 24564 }]
+            vec![NvSmiEntry {
+                uuid: "GPU-1a2b-3c".into(),
+                device_id: 0x2684,
+                subsys_id: 0x40E2_1458,
+                driver: "572.16".into(),
+                name: "NVIDIA GeForce RTX 4090".into(),
+                mem_mb: 24564
+            }]
         );
     }
 
     #[test]
     fn nvidia_smi_two_gpus_and_noise() {
-        let text = "\r\n566.36, NVIDIA GeForce RTX 3060, 12288 MiB\r\n566.36, NVIDIA GeForce GTX 1050 Ti, 4096 MiB\r\nNVIDIA-SMI has failed because it couldn't communicate\r\n";
+        let text = "\r\nGPU-a, 0x250310DE, 0x0, 566.36, NVIDIA GeForce RTX 3060, 12288 MiB\r\nGPU-b, [N/A], [N/A], 566.36, NVIDIA GeForce GTX 1050 Ti, 4096 MiB\r\nNVIDIA-SMI has failed because it couldn't communicate\r\n";
         let v = parse_nvidia_smi(text);
         assert_eq!(v.len(), 2);
         assert_eq!(v[1].name, "NVIDIA GeForce GTX 1050 Ti");
-        assert_eq!(v[1].mem_mb, 4096);
+        assert_eq!((v[1].mem_mb, v[1].device_id), (4096, 0));
         assert!(parse_nvidia_smi("").is_empty());
-        assert!(parse_nvidia_smi("not, a, number").is_empty());
+        assert!(parse_nvidia_smi("not, a, number, at, all, here").is_empty());
+    }
+
+    #[test]
+    fn two_different_cards_are_named_by_uuid_whatever_the_order() {
+        // nvidia-smi (bus order): the 8 GB card first. DXGI: the 24 GB card with the monitor first.
+        let nv = vec![smi("GPU-small", 0x2882, 1, "NVIDIA GeForce RTX 4060"), smi("GPU-big", 0x2684, 2, "NVIDIA GeForce RTX 4090")];
+        let dxgi = vec![adapter("NVIDIA GeForce RTX 4090", 0x2684, 2), adapter("NVIDIA GeForce RTX 4060", 0x2882, 1)];
+        assert_eq!(match_nvidia(&dxgi, &nv), vec![Some(1), Some(0)]);
+        assert_eq!(cuda_picks(&dxgi, &nv), vec![CudaPick::Uuid("GPU-big".into()), CudaPick::Uuid("GPU-small".into())]);
+        // Without PCI ids the names still tell them apart.
+        let no_ids = vec![adapter("NVIDIA GeForce RTX 4090", 0, 0), adapter("NVIDIA GeForce RTX 4060", 0, 0)];
+        assert_eq!(match_nvidia(&no_ids, &nv), vec![Some(1), Some(0)]);
+    }
+
+    #[test]
+    fn a_single_card_stays_selected_by_position() {
+        let one = vec![adapter("NVIDIA GeForce RTX 4070", 0x2786, 3)];
+        assert_eq!(cuda_picks(&one, &[smi("GPU-a", 0x2786, 3, "NVIDIA GeForce RTX 4070")]), vec![CudaPick::Position]);
+        assert_eq!(cuda_picks(&one, &[]), vec![CudaPick::Position]);
+        assert!(cuda_picks(&[], &[]).is_empty());
+    }
+
+    #[test]
+    fn cards_that_cannot_be_told_apart_are_never_guessed() {
+        let twins = vec![adapter("NVIDIA GeForce RTX 3090", 0x2204, 4), adapter("NVIDIA GeForce RTX 3090", 0x2204, 4)];
+        let nv = vec![smi("GPU-1", 0x2204, 4, "NVIDIA GeForce RTX 3090"), smi("GPU-2", 0x2204, 4, "NVIDIA GeForce RTX 3090")];
+        assert_eq!(cuda_picks(&twins, &nv), vec![CudaPick::Uuid("GPU-1".into()), CudaPick::Uuid("GPU-2".into())]);
+        // nvidia-smi silent: alike cards may go by position, different ones may not.
+        assert_eq!(cuda_picks(&twins, &[]), vec![CudaPick::Position, CudaPick::Position]);
+        let mixed = vec![adapter("NVIDIA GeForce RTX 4090", 0x2684, 2), adapter("NVIDIA GeForce RTX 4060", 0x2882, 1)];
+        assert_eq!(cuda_picks(&mixed, &[]), vec![CudaPick::Unknown, CudaPick::Unknown]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_hung_tool_is_given_up_on() {
+        let mut cmd = hidden_std_command("ping");
+        cmd.args(["-n", "30", "127.0.0.1"]);
+        let start = std::time::Instant::now();
+        assert_eq!(output_within(cmd, std::time::Duration::from_millis(400)).unwrap(), None);
+        assert!(start.elapsed() < std::time::Duration::from_secs(10));
+        assert!(output_within(hidden_std_command("no-such-tool-framely"), std::time::Duration::from_secs(1)).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn free_space_of_a_folder_that_does_not_exist_yet() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(free_bytes(&dir.path().join("Framely").join("models")).is_some_and(|b| b > 0));
     }
 
     #[test]
