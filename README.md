@@ -12,7 +12,7 @@ It runs on your own graphics card. No account, no subscription, nothing uploaded
 
 <a href="https://github.com/luzazzm-stack/framely/releases/latest/download/Framely-Setup.exe"><img src="docs/images/download-button.svg" width="340" alt="Download Framely for Windows"></a>
 
-<sub>Beta · version 0.1.1 · <a href="https://github.com/luzazzm-stack/framely/releases/latest">What's new</a></sub>
+<sub>Beta · version 0.1.2 · <a href="https://github.com/luzazzm-stack/framely/releases/latest">What's new</a></sub>
 
 <br><br>
 
