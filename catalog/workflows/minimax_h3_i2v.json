@@ -43,6 +43,19 @@
       "image": "{{IMAGE}}"
     }
   },
+  "17": {
+    "class_type": "ImageScale",
+    "inputs": {
+      "image": [
+        "6",
+        0
+      ],
+      "upscale_method": "lanczos",
+      "width": "{{WIDTH}}",
+      "height": "{{HEIGHT}}",
+      "crop": "center"
+    }
+  },
   "7": {
     "class_type": "MiniMaxH3ImageToVideo",
     "inputs": {
@@ -59,7 +72,7 @@
       "height": "{{HEIGHT}}",
       "length": "{{FRAMES}}",
       "first_frame": [
-        "6",
+        "17",
         0
       ]
     }
