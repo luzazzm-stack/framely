@@ -2,6 +2,7 @@
 
 use anyhow::{anyhow, bail, Context, Result};
 use futures_util::StreamExt;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -78,10 +79,69 @@ pub fn plan_resume(part_len: u64, status: u16, content_range: Option<&str>) -> R
     }
 }
 
-fn part_path(dest: &Path) -> PathBuf {
+pub fn part_path(dest: &Path) -> PathBuf {
     let mut s = dest.as_os_str().to_os_string();
     s.push(".part");
     PathBuf::from(s)
+}
+
+/// Next to a `.part`: what it is a part of.
+pub fn part_meta_path(dest: &Path) -> PathBuf {
+    let mut s = part_path(dest).into_os_string();
+    s.push(".meta");
+    PathBuf::from(s)
+}
+
+#[derive(Serialize, Deserialize, Debug, Default, Clone)]
+struct PartMeta {
+    url: String,
+    /// The checksum asked for, empty when the file has none (engine downloads).
+    sha256: String,
+    /// Strong ETag, else Last-Modified, of the answer the part was written from. May be empty.
+    validator: String,
+}
+
+fn read_part_meta(dest: &Path) -> Option<PartMeta> {
+    serde_json::from_str(&std::fs::read_to_string(part_meta_path(dest)).ok()?).ok()
+}
+
+/// May this `.part` be continued for the file we want now?
+fn can_resume(meta: Option<&PartMeta>, url: &str, sha256: Option<&str>) -> bool {
+    match (meta, sha256) {
+        // With a checksum the content is pinned: the same checksum is the same file.
+        (Some(m), Some(want)) => m.sha256 == want,
+        // Without one the server has to confirm it, so we need the same URL and its validator.
+        (Some(m), None) => m.sha256.is_empty() && m.url == url && !m.validator.is_empty(),
+        // A part from an older version of the app: the checksum still proves the result.
+        (None, Some(_)) => true,
+        (None, None) => false,
+    }
+}
+
+/// The value to send back in `If-Range`. Weak ETags are not allowed there.
+fn validator_of(headers: &reqwest::header::HeaderMap) -> String {
+    let get = |k: reqwest::header::HeaderName| headers.get(k).and_then(|v| v.to_str().ok()).map(str::to_string);
+    get(reqwest::header::ETAG)
+        .filter(|e| !e.starts_with("W/"))
+        .or_else(|| get(reqwest::header::LAST_MODIFIED))
+        .unwrap_or_default()
+}
+
+/// Size of the whole file on the server, as far as this answer tells.
+fn server_size(resp: &reqwest::Response) -> Option<u64> {
+    match resp.status().as_u16() {
+        206 | 416 => resp
+            .headers()
+            .get(reqwest::header::CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| parse_content_range(s).2),
+        _ => resp.content_length(),
+    }
+}
+
+async fn remove_part(dest: &Path) {
+    let _ = tokio::fs::remove_file(part_path(dest)).await;
+    let _ = tokio::fs::remove_file(part_meta_path(dest)).await;
 }
 
 pub async fn sha256_file(path: &Path) -> Result<String> {
@@ -189,35 +249,58 @@ where
     let part = part_path(dest);
     let mut refetches = 0;
     let (resp, mut offset) = loop {
-        let part_len = tokio::fs::metadata(&part).await.map(|m| m.len()).unwrap_or(0);
+        let mut part_len = tokio::fs::metadata(&part).await.map(|m| m.len()).unwrap_or(0);
+        let meta = read_part_meta(dest);
+        if part_len > 0 && !can_resume(meta.as_ref(), url, sha256) {
+            remove_part(dest).await;
+            part_len = 0;
+        }
+        // No checksum: only the server can tell that the file is still the one the part came from.
+        let validator = meta.map(|m| m.validator).filter(|_| part_len > 0 && sha256.is_none());
         let mut req = client.get(url);
         if part_len > 0 {
             req = req.header(reqwest::header::RANGE, format!("bytes={part_len}-"));
         }
+        if let Some(v) = &validator {
+            req = req.header(reqwest::header::IF_RANGE, v);
+        }
         let resp = req.send().await.with_context(|| format!("request failed: {url}"))?;
         let status = resp.status().as_u16();
-        if part_len == 0 {
-            if !resp.status().is_success() {
-                return Err(http_error(status, url));
-            }
-            break (resp, 0u64);
-        }
-        if !(status == 200 || status == 206 || status == 416) {
+        let usable = if part_len == 0 { resp.status().is_success() } else { matches!(status, 200 | 206 | 416) };
+        if !usable {
             return Err(http_error(status, url));
+        }
+        // Checked before the part is touched: a good part is never overwritten by some other file.
+        if let (Some(want), Some(got)) = (expected_size, server_size(&resp)) {
+            if got != want {
+                return Err(anyhow::Error::new(Fatal(format!(
+                    "the server sent a file of {got} bytes but {want} were expected (the file changed there, or the network showed a login page)"
+                ))));
+            }
+        }
+        if part_len == 0 {
+            break (resp, 0u64);
         }
         let cr = resp
             .headers()
             .get(reqwest::header::CONTENT_RANGE)
             .and_then(|v| v.to_str().ok())
             .map(|s| s.to_string());
-        match plan_resume(part_len, status, cr.as_deref()) {
+        let mut action = plan_resume(part_len, status, cr.as_deref());
+        // A server may ignore If-Range and send a range of the NEW file.
+        if matches!(action, ResumeAction::Append | ResumeAction::Complete)
+            && validator.as_ref().is_some_and(|v| *v != validator_of(resp.headers()))
+        {
+            action = ResumeAction::Refetch;
+        }
+        match action {
             ResumeAction::Append => break (resp, part_len),
             ResumeAction::Overwrite => break (resp, 0),
             ResumeAction::Complete => {
-                return finish(&part, dest, sha256, expected_size, on_progress).await;
+                return finish(dest, sha256, expected_size, on_progress).await;
             }
             ResumeAction::Refetch => {
-                let _ = tokio::fs::remove_file(&part).await;
+                remove_part(dest).await;
                 refetches += 1;
                 if refetches > 2 {
                     bail!("server gave unusable range answers for {url}");
@@ -243,7 +326,15 @@ where
     let mut file = if offset > 0 {
         tokio::fs::OpenOptions::new().append(true).open(&part).await?
     } else {
-        tokio::fs::File::create(&part).await?
+        // Empty the part first, then say what it will hold.
+        let f = tokio::fs::File::create(&part).await?;
+        let meta = PartMeta {
+            url: url.to_string(),
+            sha256: sha256.unwrap_or_default().to_string(),
+            validator: validator_of(resp.headers()),
+        };
+        tokio::fs::write(part_meta_path(dest), serde_json::to_vec(&meta)?).await?;
+        f
     };
     on_progress(offset, total);
     let mut stream = resp.bytes_stream();
@@ -265,7 +356,7 @@ where
             bail!("download ended early ({offset} of {t} bytes)");
         }
     }
-    finish(&part, dest, sha256, expected_size, on_progress).await
+    finish(dest, sha256, expected_size, on_progress).await
 }
 
 fn http_error(status: u16, url: &str) -> anyhow::Error {
@@ -279,7 +370,6 @@ fn http_error(status: u16, url: &str) -> anyhow::Error {
 }
 
 async fn finish<F>(
-    part: &Path,
     dest: &Path,
     sha256: Option<&str>,
     expected_size: Option<u64>,
@@ -288,10 +378,11 @@ async fn finish<F>(
 where
     F: FnMut(u64, Option<u64>) + Send,
 {
+    let part = &part_path(dest);
     let len = tokio::fs::metadata(part).await?.len();
     if let Some(s) = expected_size {
         if s != len {
-            let _ = tokio::fs::remove_file(part).await;
+            remove_part(dest).await;
             return Err(anyhow::Error::new(Fatal(format!(
                 "file size is {len} bytes but {s} were expected"
             ))));
@@ -300,7 +391,7 @@ where
     if let Some(want) = sha256 {
         let got = sha256_file(part).await?;
         if got != want {
-            let _ = tokio::fs::remove_file(part).await;
+            remove_part(dest).await;
             return Err(anyhow::Error::new(Fatal(format!(
                 "checksum mismatch (expected {want}, got {got})"
             ))));
@@ -308,8 +399,23 @@ where
     }
     let _ = tokio::fs::remove_file(dest).await;
     tokio::fs::rename(part, dest).await?;
+    let _ = tokio::fs::remove_file(part_meta_path(dest)).await;
     on_progress(len, Some(len));
     Ok(())
+}
+
+/// Unpack a downloaded archive and delete it, whether that worked or not: a broken archive left in
+/// place would be taken as "already downloaded" by every later try.
+pub fn unpack_download(
+    zip_path: &Path,
+    dest: &Path,
+    strip_root: bool,
+    filter: Option<&dyn Fn(&str) -> bool>,
+    on_progress: impl FnMut(usize, usize),
+) -> Result<usize> {
+    let r = extract_zip(zip_path, dest, strip_root, filter, on_progress);
+    let _ = std::fs::remove_file(zip_path);
+    r
 }
 
 /// Extract a zip. `strip_root` drops the first path component (GitHub archives have one top folder).
@@ -586,6 +692,135 @@ mod tests {
             .unwrap_err();
         assert!(is_cancelled(&err));
         assert!(!dest.exists());
+    }
+
+    /// Like `serve`, for files with an ETag. `honour_if_range`: a stale If-Range gets the whole file
+    /// (as HTTP asks); otherwise the server ignores it and sends the range anyway.
+    async fn serve_tagged(body: Vec<u8>, etag: &'static str, honour_if_range: bool) -> (String, Arc<Mutex<Vec<String>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(vec![]));
+        let seen2 = seen.clone();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut got = Vec::new();
+                let mut buf = vec![0u8; 8192];
+                while !got.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    got.extend_from_slice(&buf[..n]);
+                }
+                let text = String::from_utf8_lossy(&got).to_ascii_lowercase();
+                seen2.lock().unwrap().push(text.clone());
+                let header = |k: &str| text.lines().find_map(|l| l.strip_prefix(k).map(|v| v.trim().to_string()));
+                let stale = header("if-range:").is_some_and(|v| v != etag.to_ascii_lowercase());
+                let start = header("range:")
+                    .filter(|_| !(stale && honour_if_range))
+                    .and_then(|r| r.trim_start_matches("bytes=").trim_end_matches('-').parse::<usize>().ok())
+                    .unwrap_or(0);
+                let total = body.len();
+                let head = if start >= total && start > 0 {
+                    format!("HTTP/1.1 416 Range Not Satisfiable\r\nETag: {etag}\r\nContent-Range: bytes */{total}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                } else if start > 0 {
+                    format!("HTTP/1.1 206 Partial Content\r\nETag: {etag}\r\nContent-Range: bytes {start}-{}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", total - 1, total - start)
+                } else {
+                    format!("HTTP/1.1 200 OK\r\nETag: {etag}\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n")
+                };
+                let _ = sock.write_all(head.as_bytes()).await;
+                let _ = sock.write_all(&body[start.min(total)..]).await;
+                let _ = sock.flush().await;
+            }
+        });
+        (format!("http://{addr}/latest.zip"), seen)
+    }
+
+    /// A half download of `old`, as this app leaves it (engine file: no checksum).
+    fn half_downloaded(dest: &Path, url: &str, old: &[u8], validator: &str) {
+        std::fs::write(part_path(dest), &old[..old.len() / 2]).unwrap();
+        let meta = PartMeta { url: url.into(), sha256: String::new(), validator: validator.into() };
+        std::fs::write(part_meta_path(dest), serde_json::to_vec(&meta).unwrap()).unwrap();
+    }
+
+    async fn fetch_unpinned(url: &str, dest: &Path) -> Result<()> {
+        download_file(&http_client(), url, dest, None, None, &AtomicBool::new(false), |_, _| {}).await
+    }
+
+    #[tokio::test]
+    async fn resume_without_checksum_continues_only_the_same_release() {
+        let new = payload(60_000);
+        let old: Vec<u8> = new.iter().map(|b| b ^ 0x55).collect();
+        let dir = tempfile::tempdir().unwrap();
+        // Same release: continued from where it was.
+        let (url, seen) = serve_tagged(new.clone(), "\"v2\"", true).await;
+        let dest = dir.path().join("same.zip");
+        half_downloaded(&dest, &url, &new, "\"v2\"");
+        fetch_unpinned(&url, &dest).await.unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), new);
+        assert!(seen.lock().unwrap()[0].contains("if-range: \"v2\""));
+        assert!(!part_meta_path(&dest).exists());
+        // A newer release was published: never joined with the old half.
+        for honour in [true, false] {
+            let (url, _seen) = serve_tagged(new.clone(), "\"v2\"", honour).await;
+            let dest = dir.path().join(format!("changed-{honour}.zip"));
+            half_downloaded(&dest, &url, &old, "\"v1\"");
+            fetch_unpinned(&url, &dest).await.unwrap();
+            assert_eq!(std::fs::read(&dest).unwrap(), new, "server honours If-Range: {honour}");
+        }
+    }
+
+    #[tokio::test]
+    async fn part_of_unknown_origin_is_not_continued_without_checksum() {
+        let new = payload(60_000);
+        let (url, seen) = serve_tagged(new.clone(), "\"v2\"", true).await;
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("a.zip");
+        std::fs::write(part_path(&dest), vec![7u8; 30_000]).unwrap();
+        fetch_unpinned(&url, &dest).await.unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), new);
+        assert!(!seen.lock().unwrap()[0].contains("range:"));
+    }
+
+    #[tokio::test]
+    async fn a_model_part_is_kept_when_the_server_file_has_another_size() {
+        let server = payload(70_000);
+        let ours = payload(100_000);
+        let (url, _seen) = serve(server, Mode::Ranges).await;
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("m.safetensors");
+        std::fs::write(part_path(&dest), &ours[..40_000]).unwrap();
+        let cancel = AtomicBool::new(false);
+        let err = download_file(&http_client(), &url, &dest, Some(&sha(&ours)), Some(100_000), &cancel, |_, _| {})
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("expected"), "{err}");
+        assert_eq!(std::fs::metadata(part_path(&dest)).unwrap().len(), 40_000);
+    }
+
+    #[tokio::test]
+    async fn a_part_of_an_older_model_file_is_not_continued() {
+        let new = payload(50_000);
+        let (url, seen) = serve(new.clone(), Mode::Ranges).await;
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("m.gguf");
+        std::fs::write(part_path(&dest), vec![3u8; 20_000]).unwrap();
+        let meta = PartMeta { url: url.clone(), sha256: "1".repeat(64), validator: String::new() };
+        std::fs::write(part_meta_path(&dest), serde_json::to_vec(&meta).unwrap()).unwrap();
+        download_file(&http_client(), &url, &dest, Some(&sha(&new)), Some(50_000), &AtomicBool::new(false), |_, _| {})
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), new);
+        assert_eq!(seen.lock().unwrap()[0], None, "starts from zero");
+    }
+
+    #[test]
+    fn a_broken_archive_is_deleted_after_a_failed_unpack() {
+        let dir = tempfile::tempdir().unwrap();
+        let zip = dir.path().join("ffmpeg.zip");
+        std::fs::write(&zip, b"two releases glued together").unwrap();
+        assert!(unpack_download(&zip, &dir.path().join("out"), true, None, |_, _| {}).is_err());
+        assert!(!zip.exists(), "the next try must download it again");
     }
 
     #[test]

@@ -455,7 +455,7 @@ async fn extract_step(
     let h = tokio::task::spawn_blocking(move || {
         let f = filter;
         let fr: Option<&dyn Fn(&str) -> bool> = f.as_deref().map(|b| b as &dyn Fn(&str) -> bool);
-        net::extract_zip(&zip, &dest, strip_root, fr, |d, t| {
+        net::unpack_download(&zip, &dest, strip_root, fr, |d, t| {
             let _ = tx.send((d, t));
         })
     });
@@ -551,6 +551,8 @@ async fn step_vcredist(ctx: &Ctx) -> Result<()> {
             "The Visual C++ runtime install did not finish (code {code}). If you clicked No on the Windows prompt, run Framely setup again and click Yes."
         );
     }
+        // The file may be the problem: the next try downloads it again.
+        let _ = std::fs::remove_file(&exe);
     let _ = std::fs::remove_file(&exe);
     Ok(())
 }
@@ -560,7 +562,6 @@ async fn step_uv(ctx: &Ctx) -> Result<()> {
     let zip = ctx.dir.join("downloads").join("uv.zip");
     download_step(ctx, "uv", UV_ZIP_URL, &zip, "uv").await?;
     extract_step(ctx, "uv", &zip, &ctx.dir, false, None, "uv").await?;
-    let _ = std::fs::remove_file(&zip);
     if !uv_exe(&ctx.dir).is_file() {
         bail!("uv.exe was not found in the downloaded archive.");
     }
@@ -658,7 +659,6 @@ async fn step_comfyui(ctx: &Ctx) -> Result<()> {
         std::fs::remove_dir_all(&dest).context("Could not remove the old ComfyUI folder")?;
     }
     extract_step(ctx, "comfyui", &zip, &dest, true, None, "ComfyUI").await?;
-    let _ = std::fs::remove_file(&zip);
     if !dest.join("main.py").is_file() {
         bail!("ComfyUI main.py not found after unpacking.");
     }
@@ -677,7 +677,6 @@ async fn step_gguf(ctx: &Ctx) -> Result<()> {
         std::fs::remove_dir_all(&dest).ok();
     }
     extract_step(ctx, "gguf", &zip, &dest, true, None, "ComfyUI-GGUF").await?;
-    let _ = std::fs::remove_file(&zip);
     let req = dest.join("requirements.txt");
     if req.is_file() {
         let mut c = ctx.uv_cmd();
@@ -704,7 +703,6 @@ async fn step_ffmpeg(ctx: &Ctx) -> Result<()> {
     }
     std::fs::copy(&src, ffmpeg_exe(&ctx.dir)).context("Could not save ffmpeg.exe")?;
     let _ = std::fs::remove_dir_all(&tmp);
-    let _ = std::fs::remove_file(&zip);
     Ok(())
 }
 
