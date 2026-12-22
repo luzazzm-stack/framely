@@ -134,11 +134,16 @@ pub async fn cancel_download(state: State<'_, AppState>, model_id: String) -> Re
 
 #[tauri::command]
 pub async fn delete_model(state: State<'_, AppState>, model_id: String) -> Result<(), String> {
-    if state.downloads.is_active(&model_id) {
-        return Err("This model is downloading. Cancel the download first.".into());
-    }
     let s = load_settings().await?;
-    tokio::task::spawn_blocking(move || downloads::delete_model(&PathBuf::from(&s.models_dir), &model_id))
+    let (cat, _) = state.catalog(false).await?;
+    let files: Vec<String> = cat
+        .models
+        .iter()
+        .filter(|m| m.id == model_id)
+        .flat_map(|m| m.variants.iter().flat_map(|v| v.files.iter().map(|f| f.dest.clone())))
+        .collect();
+    let downloads = state.downloads.clone();
+    tokio::task::spawn_blocking(move || downloads.delete_model(&PathBuf::from(&s.models_dir), &model_id, &files))
         .await
         .map_err(|e| e.to_string())?
 }
@@ -148,6 +153,7 @@ pub async fn start_engines(app: AppHandle, state: State<'_, AppState>) -> Result
     let hw = detect().await?;
     let s = load_settings().await?;
     let plan = engine::plan_from_gpus(&hw.gpus, &s.gpu_indices)?;
+/// Remove an installed model, or what a cancelled or failed download left of one.
     let status = state.engine.status(&settings::engine_dir(), Ok(&plan));
     if !status.installed {
         return Err("The engine is not installed yet. Finish the setup first.".into());

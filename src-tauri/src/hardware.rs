@@ -534,6 +534,28 @@ fn os_string_uncached() -> String {
     let mut cmd = hidden_std_command("cmd");
     cmd.args(["/C", "ver"]);
     if let Ok(out) = cmd.output() {
+/// Free bytes (for this user) on the drive that holds `path`, which need not exist yet.
+#[cfg(windows)]
+pub fn free_bytes(path: &std::path::Path) -> Option<u64> {
+    use windows::core::PCWSTR;
+    use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    let dir = path.ancestors().find(|p| p.is_dir())?;
+    let mut wide: Vec<u16> = std::os::windows::ffi::OsStrExt::encode_wide(dir.as_os_str()).collect();
+    // A network share path needs the trailing backslash.
+    if wide.last() != Some(&(b'\\' as u16)) {
+        wide.push(b'\\' as u16);
+    }
+    wide.push(0);
+    let mut free = 0u64;
+    unsafe { GetDiskFreeSpaceExW(PCWSTR(wide.as_ptr()), Some(&mut free), None, None).ok()? };
+    Some(free)
+}
+
+#[cfg(not(windows))]
+pub fn free_bytes(_path: &std::path::Path) -> Option<u64> {
+    None
+}
+
         let s = String::from_utf8_lossy(&out.stdout).to_string();
         if let Some(v) = s.split("Version").nth(1) {
             let v = v.trim().trim_end_matches(']').trim().to_string();

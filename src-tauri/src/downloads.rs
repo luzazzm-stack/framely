@@ -2,11 +2,12 @@
 //! `<models_dir>\.framely\installed\<model_id>.json`.
 
 use crate::catalog::{Catalog, FileSpec, Variant};
+use crate::hardware;
 use crate::net;
 use futures_util::future::join_all;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -15,6 +16,8 @@ use tauri::{AppHandle, Emitter};
 use tokio::sync::Semaphore;
 
 pub const MAX_CONCURRENT_FILES: usize = 2;
+/// Left free on the models drive: Windows (paging file) and other apps must keep working.
+pub const DISK_RESERVE_BYTES: u64 = 5 * 1024 * 1024 * 1024;
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
 struct Marker {
@@ -48,6 +51,14 @@ fn read_marker(models_dir: &Path, model_id: &str) -> Option<Marker> {
     serde_json::from_str(&t).ok()
 }
 
+/// Every file of this version is on disk with the size the catalog gives. False for an installed
+/// model after the catalog changed one of its files.
+pub fn files_present(models_dir: &Path, variant: &Variant) -> bool {
+    variant.files.iter().all(|f| {
+        std::fs::metadata(models_dir.join(&f.dest)).is_ok_and(|m| f.size == 0 || m.len() == f.size)
+    })
+}
+
 /// The variant that is installed for this model, only if all its files are still on disk.
 pub fn installed_variant(models_dir: &Path, model_id: &str) -> Option<String> {
     let m = read_marker(models_dir, model_id)?;
@@ -74,10 +85,47 @@ pub fn safe_dest(models_dir: &Path, dest: &str) -> Result<PathBuf, String> {
     Ok(models_dir.join(p))
 }
 
+/// One key per file on disk (Windows paths ignore case).
+fn file_key(dest: &str) -> String {
+    dest.replace('\\', "/").to_lowercase()
+}
+
+/// Bytes these downloads still have to write: whole files that are there and the part files count.
+pub fn remaining_bytes<'a>(downloads: impl Iterator<Item = (&'a Path, &'a FileSpec)>) -> u64 {
+    let len = |p: &Path| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+    let mut per_file: HashMap<String, u64> = HashMap::new();
+    for (models_dir, f) in downloads {
+        let dest = models_dir.join(&f.dest);
+        let left = if f.size > 0 && len(&dest) == f.size { 0 } else { f.size.saturating_sub(len(&net::part_path(&dest))) };
+        // Two models that share a file write it once.
+        per_file.insert(file_key(&dest.to_string_lossy()), left);
+    }
+    per_file.values().sum()
+}
+
+pub fn check_space(needed: u64, free: u64) -> Result<(), String> {
+    if needed == 0 || needed.saturating_add(DISK_RESERVE_BYTES) <= free {
+        return Ok(());
+    }
+    let gb = |b: u64| b as f64 / crate::util::GIB;
+    Err(format!(
+        "Not enough free space on the drive of your models folder: {:.1} GB still to download (with downloads already running), {:.1} GB free, and Framely leaves {:.0} GB free for Windows. Free some space or choose another models folder in Settings.",
+        gb(needed),
+        gb(free),
+        gb(DISK_RESERVE_BYTES)
+    ))
+}
+
+struct Active {
+    cancel: Arc<AtomicBool>,
+    models_dir: PathBuf,
+    files: Vec<FileSpec>,
+}
+
 #[derive(Default)]
 pub struct DownloadManager {
     sem: Option<Arc<Semaphore>>,
-    active: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    active: Mutex<HashMap<String, Active>>,
 }
 
 impl DownloadManager {
@@ -93,15 +141,55 @@ impl DownloadManager {
     }
 
     pub fn cancel(&self, model_id: &str) {
-        if let Some(flag) = self.active.lock().unwrap().get(model_id) {
-            flag.store(true, Ordering::SeqCst);
+        if let Some(a) = self.active.lock().unwrap().get(model_id) {
+            a.cancel.store(true, Ordering::SeqCst);
         }
     }
 
     pub fn cancel_all(&self) {
-        for flag in self.active.lock().unwrap().values() {
-            flag.store(true, Ordering::SeqCst);
+        for a in self.active.lock().unwrap().values() {
+            a.cancel.store(true, Ordering::SeqCst);
         }
+    }
+
+    /// Mark a download as running, if it is not already and it fits on the drive.
+    fn register(
+        &self,
+        model_id: &str,
+        models_dir: &Path,
+        files: &[FileSpec],
+        free: Option<u64>,
+    ) -> Result<Arc<AtomicBool>, String> {
+        let mut active = self.active.lock().unwrap();
+        if active.contains_key(model_id) {
+            return Err("This model is already downloading.".into());
+        }
+        let drive = hardware::drive_letter(models_dir);
+        let running = active
+            .values()
+            .filter(|a| a.models_dir == models_dir || (drive.is_some() && hardware::drive_letter(&a.models_dir) == drive))
+            .flat_map(|a| a.files.iter().map(move |f| (a.models_dir.as_path(), f)));
+        if let Some(free) = free {
+            check_space(remaining_bytes(running.chain(files.iter().map(|f| (models_dir, f)))), free)?;
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        active.insert(
+            model_id.to_string(),
+            Active { cancel: cancel.clone(), models_dir: models_dir.to_path_buf(), files: files.to_vec() },
+        );
+        Ok(cancel)
+    }
+
+    /// Remove a model's files (see `delete_files`), never a file that a running download uses.
+    /// The lock is held meanwhile, so no download can start between the check and the delete.
+    pub fn delete_model(&self, models_dir: &Path, model_id: &str, catalog_files: &[String]) -> Result<(), String> {
+        let active = self.active.lock().unwrap();
+        if active.contains_key(model_id) {
+            return Err("This model is downloading. Cancel the download first.".into());
+        }
+        let in_use: HashSet<String> =
+            active.values().flat_map(|a| a.files.iter().map(|f| file_key(&f.dest))).collect();
+        delete_files(models_dir, model_id, catalog_files, in_use)
     }
 
     /// Validate, then download in the background. Events: download-progress / download-done / download-error.
@@ -131,14 +219,7 @@ impl DownloadManager {
         for f in &variant.files {
             safe_dest(&models_dir, &f.dest)?;
         }
-        let cancel = Arc::new(AtomicBool::new(false));
-        {
-            let mut a = self.active.lock().unwrap();
-            if a.contains_key(model_id) {
-                return Err("This model is already downloading.".into());
-            }
-            a.insert(model_id.to_string(), cancel.clone());
-        }
+        let cancel = self.register(model_id, &models_dir, &variant.files, hardware::free_bytes(&models_dir))?;
         let this = self.clone();
         let model_id = model_id.to_string();
         tokio::spawn(async move {
@@ -191,7 +272,18 @@ impl DownloadManager {
             let dest = models_dir.join(&f.dest);
             let f: FileSpec = f.clone();
             async move {
-                let _permit = sem.acquire().await.ok();
+                // A download waiting for its turn must also react to Cancel (and keep its place).
+                let acquire = sem.acquire();
+                tokio::pin!(acquire);
+                let _permit = loop {
+                    if cancel.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    tokio::select! {
+                        p = &mut acquire => break p.ok(),
+                        _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+                    }
+                };
                 if cancel.load(Ordering::SeqCst) {
                     return;
                 }
@@ -267,12 +359,22 @@ fn write_marker(models_dir: &Path, model_id: &str, variant: &Variant) -> Result<
     .map_err(|e| format!("cannot save install record: {e}"))
 }
 
-/// Delete the model's files (except files another installed model also uses) and its record.
-pub fn delete_model(models_dir: &Path, model_id: &str) -> Result<(), String> {
-    let Some(marker) = read_marker(models_dir, model_id) else {
-        return Ok(());
+/// Delete the model's files and its record. An installed model: the files in its record, and any half
+/// downloaded (`.part`) file of this model. No record (cancelled or failed download): what there is of
+/// `catalog_files`, the model's files in the catalog.
+/// Files of another installed model, and `in_use` (running downloads), are kept.
+fn delete_files(
+    models_dir: &Path,
+    model_id: &str,
+    catalog_files: &[String],
+    in_use: HashSet<String>,
+) -> Result<(), String> {
+    let marker = read_marker(models_dir, model_id);
+    let files: Vec<String> = match &marker {
+        Some(m) => m.files.iter().map(|f| f.dest.clone()).collect(),
+        None => catalog_files.to_vec(),
     };
-    let mut shared: std::collections::HashSet<String> = Default::default();
+    let mut shared = in_use;
     if let Ok(rd) = std::fs::read_dir(marker_dir(models_dir)) {
         for e in rd.flatten() {
             let name = e.file_name().to_string_lossy().to_string();
@@ -281,22 +383,30 @@ pub fn delete_model(models_dir: &Path, model_id: &str) -> Result<(), String> {
             }
             if let Ok(t) = std::fs::read_to_string(e.path()) {
                 if let Ok(m) = serde_json::from_str::<Marker>(&t) {
-                    shared.extend(m.files.into_iter().map(|f| f.dest));
+                    shared.extend(m.files.into_iter().map(|f| file_key(&f.dest)));
                 }
             }
         }
     }
-    for f in &marker.files {
-        if shared.contains(&f.dest) {
+    for f in &files {
+        if shared.contains(&file_key(f)) {
             continue;
         }
-        let p = safe_dest(models_dir, &f.dest)?;
-        let _ = std::fs::remove_file(&p);
-        let mut part = p.into_os_string();
-        part.push(".part");
-        let _ = std::fs::remove_file(PathBuf::from(part));
+        let _ = std::fs::remove_file(safe_dest(models_dir, f)?);
     }
-    std::fs::remove_file(marker_path(models_dir, model_id)).map_err(|e| e.to_string())
+    // Half downloads are never part of an install (e.g. a cancelled update), so all of them can go.
+    for f in files.iter().chain(catalog_files) {
+        if shared.contains(&file_key(f)) {
+            continue;
+        }
+        let p = safe_dest(models_dir, f)?;
+        let _ = std::fs::remove_file(net::part_path(&p));
+        let _ = std::fs::remove_file(net::part_meta_path(&p));
+    }
+    match marker {
+        Some(_) => std::fs::remove_file(marker_path(models_dir, model_id)).map_err(|e| e.to_string()),
+        None => Ok(()),
+    }
 }
 
 /// Throttles progress events (every 300 ms) and smooths the speed.
@@ -384,7 +494,7 @@ mod tests {
         v2.files = vec![v.files[1].clone()];
         write_marker(md, "m2", &v2).unwrap();
 
-        delete_model(md, "m1").unwrap();
+        DownloadManager::new().delete_model(md, "m1", &[]).unwrap();
         assert!(!md.join("diffusion_models/a.safetensors").exists());
         assert!(md.join("vae/shared.safetensors").exists());
         assert_eq!(installed_variant(md, "m1"), None);
@@ -393,5 +503,131 @@ mod tests {
         // File removed by hand -> no longer "installed".
         std::fs::remove_file(md.join("vae/shared.safetensors")).unwrap();
         assert_eq!(installed_variant(md, "m2"), None);
+    }
+
+    fn put(md: &Path, rel: &str, len: usize) {
+        let p = md.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, vec![0u8; len]).unwrap();
+    }
+
+    fn files(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn removing_a_model_keeps_what_a_running_download_uses() {
+        let dir = tempfile::tempdir().unwrap();
+        let md = dir.path();
+        let v = variant();
+        put(md, "diffusion_models/a.safetensors", 3);
+        put(md, "vae/shared.safetensors", 2);
+        write_marker(md, "wan-5b", &v).unwrap();
+        // Another model is downloading and already has the shared file.
+        let dm = DownloadManager::new();
+        dm.register("wan-a14b", md, &v.files[1..], None).unwrap();
+        dm.delete_model(md, "wan-5b", &[]).unwrap();
+        assert!(!md.join("diffusion_models/a.safetensors").exists());
+        assert!(md.join("vae/shared.safetensors").exists(), "the running download needs it");
+        // The downloading model itself cannot be removed.
+        assert!(dm.delete_model(md, "wan-a14b", &[]).unwrap_err().contains("downloading"));
+    }
+
+    #[test]
+    fn a_cancelled_download_can_be_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let md = dir.path();
+        // Installed model with a shared file; a second model was cancelled half way.
+        let mut installed = variant();
+        installed.files.remove(0);
+        put(md, "vae/shared.safetensors", 2);
+        write_marker(md, "small", &installed).unwrap();
+        put(md, "diffusion_models/done.safetensors", 9);
+        put(md, "diffusion_models/half.safetensors.part", 5);
+        put(md, "diffusion_models/half.safetensors.part.meta", 1);
+        put(md, "text_encoders/busy.safetensors.part", 4);
+        put(md, "checkpoints/unrelated.safetensors", 4);
+        let dm = DownloadManager::new();
+        let busy = FileSpec { url: "u".into(), dest: "text_encoders/busy.safetensors".into(), size: 8, sha256: "".into() };
+        dm.register("other", md, &[busy], None).unwrap();
+        let catalog = files(&[
+            "diffusion_models/done.safetensors",
+            "diffusion_models/half.safetensors",
+            "VAE/shared.safetensors",
+            "text_encoders/busy.safetensors",
+        ]);
+        dm.delete_model(md, "big", &catalog).unwrap();
+        for gone in ["diffusion_models/done.safetensors", "diffusion_models/half.safetensors.part", "diffusion_models/half.safetensors.part.meta"] {
+            assert!(!md.join(gone).exists(), "{gone}");
+        }
+        for kept in ["vae/shared.safetensors", "text_encoders/busy.safetensors.part", "checkpoints/unrelated.safetensors"] {
+            assert!(md.join(kept).exists(), "{kept}");
+        }
+        assert_eq!(installed_variant(md, "small").as_deref(), Some("fp16"));
+        // A catalog path outside the models folder is refused.
+        assert!(dm.delete_model(md, "bad", &files(&["../x"])).is_err());
+    }
+
+    #[test]
+    fn removing_an_installed_model_also_removes_a_cancelled_update() {
+        let dir = tempfile::tempdir().unwrap();
+        let md = dir.path();
+        let v = variant();
+        put(md, "diffusion_models/a.safetensors", 3);
+        put(md, "vae/shared.safetensors", 2);
+        write_marker(md, "m1", &v).unwrap();
+        put(md, "diffusion_models/a_v2.safetensors.part", 5);
+        // A complete file that is not in the record is not Framely's to delete here.
+        put(md, "diffusion_models/other_version.safetensors", 4);
+        let catalog = files(&["diffusion_models/a_v2.safetensors", "diffusion_models/other_version.safetensors"]);
+        DownloadManager::new().delete_model(md, "m1", &catalog).unwrap();
+        assert!(!md.join("diffusion_models/a_v2.safetensors.part").exists());
+        assert!(!md.join("diffusion_models/a.safetensors").exists());
+        assert!(md.join("diffusion_models/other_version.safetensors").exists());
+    }
+
+    #[test]
+    fn download_is_refused_when_it_does_not_fit() {
+        let dir = tempfile::tempdir().unwrap();
+        let md = dir.path();
+        let gib = 1024 * 1024 * 1024;
+        let spec = |dest: &str, size: u64| FileSpec { url: "u".into(), dest: dest.into(), size, sha256: "".into() };
+        let dm = DownloadManager::new();
+        let err = dm.register("h3", md, &[spec("d/a", 37 * gib)], Some(20 * gib)).unwrap_err();
+        assert!(err.contains("Not enough free space"), "{err}");
+        assert!(!dm.is_active("h3"), "a refused download is not left as running");
+        // The reserve counts: 16 GB into 20 GB free leaves less than 5 GB.
+        assert!(dm.register("x", md, &[spec("d/x", 16 * gib)], Some(20 * gib)).is_err());
+        // A running download's missing bytes count too, a file both share only once.
+        dm.register("one", md, &[spec("d/one", 10 * gib), spec("d/shared", 4 * gib)], Some(30 * gib)).unwrap();
+        assert!(dm.register("two", md, &[spec("d/two", 12 * gib)], Some(30 * gib)).is_err());
+        dm.register("three", md, &[spec("d/shared", 4 * gib), spec("d/three", gib)], Some(30 * gib)).unwrap();
+    }
+
+    #[test]
+    fn bytes_already_on_disk_are_not_needed_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let md = dir.path();
+        put(md, "d/whole", 100);
+        put(md, "d/half.part", 60);
+        let spec = |dest: &str| FileSpec { url: "u".into(), dest: dest.into(), size: 100, sha256: "".into() };
+        let all = [spec("d/whole"), spec("d/half"), spec("d/none")];
+        assert_eq!(remaining_bytes(all.iter().map(|f| (md, f))), 40 + 100);
+        assert!(check_space(0, 0).is_ok(), "nothing to write is never refused");
+    }
+
+    #[test]
+    fn a_changed_catalog_file_means_the_install_is_outdated() {
+        let dir = tempfile::tempdir().unwrap();
+        let md = dir.path();
+        let mut v = variant();
+        put(md, "diffusion_models/a.safetensors", 3);
+        put(md, "vae/shared.safetensors", 2);
+        assert!(files_present(md, &v));
+        v.files[0].dest = "diffusion_models/a_v2.safetensors".into();
+        assert!(!files_present(md, &v));
+        v = variant();
+        v.files[1].size = 7;
+        assert!(!files_present(md, &v));
     }
 }
