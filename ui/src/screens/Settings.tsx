@@ -14,12 +14,17 @@ export function Settings() {
   const [msg, setMsg] = useState('');
   const [bad, setBad] = useState(false);
   const modelsDisk = hardware?.disks.find((d) => d.mount[0]?.toUpperCase() === models.trim()[0]?.toUpperCase());
+  const supported = (hardware?.gpus ?? []).filter((g) => g.supported);
+  const ticked = supported.filter((g) => settings?.gpu_indices.includes(g.index));
+  // What is ticked: the saved choice, or every supported card. (The cards in use can be fewer.)
+  const saved = (ticked.length ? ticked : supported).map((g) => g.index);
+  const mixedMakers = new Set(supported.map((g) => g.backend)).size > 1;
 
   useEffect(() => {
     if (!settings) return;
     setModels(settings.models_dir);
     setOutput(settings.output_dir);
-    setGpus(activeGpus.map((g) => g.index));
+    setGpus(saved);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [settings]);
 
@@ -35,7 +40,7 @@ export function Settings() {
     !!settings &&
     (models !== settings.models_dir ||
       output !== settings.output_dir ||
-      gpus.join(',') !== activeGpus.map((g) => g.index).join(','));
+      gpus.join(',') !== saved.join(','));
 
   const save = async () => {
     if (!settings) return;
@@ -95,6 +100,12 @@ export function Settings() {
       <section className="card stack" aria-label="Graphics cards">
         <h2 className="h4">Graphics cards to use</h2>
         {(hardware?.gpus ?? []).length === 0 && <div className="muted small">No graphics card found.</div>}
+        {mixedMakers && (
+          <div className="muted small">
+            Only one maker's cards can be used at a time. Now used: {activeGpus.map((g) => shortGpu(g.name)).join(', ')}. To use
+            another maker's card, untick these, save, and run the engine setup again.
+          </div>
+        )}
         {(hardware?.gpus ?? []).map((g) => (
           <label key={g.index} className={`check${g.supported ? '' : ' is-off'}`}>
             <input

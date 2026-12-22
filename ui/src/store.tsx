@@ -278,7 +278,8 @@ interface Actions {
 
 interface Ctx extends Actions {
   state: State;
-  /** GPUs the app uses: settings.gpu_indices limited to supported GPUs; all supported GPUs if none chosen. */
+  /** GPUs the app uses: settings.gpu_indices limited to supported GPUs (all supported if none chosen),
+   *  of the maker the engine is built for. */
   activeGpus: Hardware['gpus'];
 }
 
@@ -386,7 +387,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
       refreshGallery,
       saveSettings: async (s) => {
         await api.saveSettings(s);
+        // Another graphics card can need another engine build: ask again.
+        const engine = await api.getEngineStatus().catch(() => null);
         dispatch({ type: 'settings', settings: s });
+        if (engine) dispatch({ type: 'engine_status', engine });
         await refreshCatalog();
       },
       installEngine: async () => {
@@ -408,11 +412,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
         }
       },
       cancelDownload: async (modelId) => {
-        try {
-          await api.cancelDownload(modelId);
-        } finally {
-          dispatch({ type: 'dl_remove', model_id: modelId });
-        }
+        // Remove the row first: the "cancelled" event that follows puts it back (with "Remove files").
+        dispatch({ type: 'dl_remove', model_id: modelId });
+        await api.cancelDownload(modelId);
       },
       clearDownload: (modelId) => dispatch({ type: 'dl_remove', model_id: modelId }),
       deleteModel: async (modelId) => {
@@ -435,12 +437,16 @@ export function AppProvider({ children }: { children: ReactNode }) {
     [refreshCatalog, refreshGallery],
   );
 
+  const engineBackend = state.engine?.backend;
   const activeGpus = useMemo(() => {
     const supported = (state.hardware?.gpus ?? []).filter((g) => g.supported);
     const chosen = state.settings?.gpu_indices ?? [];
     const picked = supported.filter((g) => chosen.includes(g.index));
-    return picked.length ? picked : supported;
-  }, [state.hardware, state.settings]);
+    const list = picked.length ? picked : supported;
+    // One engine build per install: a card of another maker never gets an engine (engine_gpus).
+    const same = list.filter((g) => g.backend === engineBackend);
+    return same.length ? same : list;
+  }, [state.hardware, state.settings, engineBackend]);
 
   const value = useMemo<Ctx>(() => ({ state, activeGpus, ...actions }), [state, activeGpus, actions]);
   return <AppCtx.Provider value={value}>{children}</AppCtx.Provider>;

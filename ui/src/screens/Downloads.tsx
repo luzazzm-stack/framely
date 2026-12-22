@@ -25,6 +25,23 @@ export function Downloads() {
     setConfirm(null);
   };
 
+  // Remove, then ask once more.
+  const removeButtons = (id: string, label: string) =>
+    confirm === id ? (
+      <div className="row">
+        <button type="button" className="btn btn-danger" onClick={() => void remove(id)}>
+          Remove for good
+        </button>
+        <button type="button" className="btn btn-ghost" onClick={() => setConfirm(null)}>
+          Keep
+        </button>
+      </div>
+    ) : (
+      <button type="button" className="btn btn-ghost" onClick={() => setConfirm(id)} aria-label={`${label} ${name(id)}`}>
+        {label}
+      </button>
+    );
+
   return (
     <>
       <div className="page-head">
@@ -87,6 +104,7 @@ export function Downloads() {
                     {d.state === 'done' ? `Installed · ${fmtBytes(d.total)}` : (d.message ?? 'Download failed.')}
                   </div>
                 </div>
+                {d.state === 'error' && !installed.some((m) => m.id === d.model_id) && removeButtons(d.model_id, 'Remove files')}
                 <button type="button" className="btn btn-ghost" onClick={() => clearDownload(d.model_id)}>
                   Dismiss
                 </button>
@@ -108,20 +126,7 @@ export function Downloads() {
                   <div className="list-title">{m.name}</div>
                   <div className="muted xs">{m.download_gb} GB on disk</div>
                 </div>
-                {confirm === m.id ? (
-                  <div className="row">
-                    <button type="button" className="btn btn-danger" onClick={() => void remove(m.id)}>
-                      Remove for good
-                    </button>
-                    <button type="button" className="btn btn-ghost" onClick={() => setConfirm(null)}>
-                      Keep
-                    </button>
-                  </div>
-                ) : (
-                  <button type="button" className="btn btn-ghost" onClick={() => setConfirm(m.id)} aria-label={`Remove ${m.name}`}>
-                    Remove
-                  </button>
-                )}
+                {removeButtons(m.id, 'Remove')}
               </li>
             ))}
           </ul>

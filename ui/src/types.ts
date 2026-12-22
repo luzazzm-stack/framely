@@ -108,6 +108,8 @@ export interface CatalogModel {
   // The contract does not say if this is the variant id or the whole variant. Both are accepted.
   chosen_variant: string | ModelVariant | null;
   installed: boolean;
+  // The version that is on disk (null when not installed). It is the one that runs.
+  installed_variant?: string | null;
   download_gb: number;
   // Runs only in low-memory mode: the model is bigger than RAM and is read from the SSD. Slow, heavy on the PC.
   low_memory?: boolean;

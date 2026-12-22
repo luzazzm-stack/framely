@@ -22,6 +22,9 @@ export function isLowMemory(m: CatalogModel | undefined, gpuIndexes?: number[]):
 }
 
 export function variantOf(m: CatalogModel): ModelVariant | null {
+  // The installed version is the one that runs, whatever would be best for the hardware now.
+  const onDisk = m.installed ? m.variants.find((v) => v.id === m.installed_variant) : undefined;
+  if (onDisk) return onDisk;
   const cv = m.chosen_variant;
   if (!cv) return m.variants[0] ?? null;
   if (typeof cv === 'object') return cv;

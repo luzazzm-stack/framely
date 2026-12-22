@@ -5,13 +5,29 @@ import { IconImage } from '../components/Icons';
 import { fmtDuration, isLowMemory, LOW_MEMORY_WARNING, shortGpu, shorten, variantOf } from '../format';
 import { navigate } from '../router';
 import { useApp, type JobItem } from '../store';
-import type { CatalogModel, Mode } from '../types';
+import type { Mode, ModelVariant } from '../types';
 
 const LENGTHS = [3, 5, 8];
 const QUALITY: Record<string, { width: number; height: number }> = {
   '480p': { width: 832, height: 480 },
   '720p': { width: 1280, height: 704 },
 };
+
+const pixelsOf = (s: { width: number; height: number }) => s.width * s.height;
+
+// The quality this version is made for, from the size in its defaults.
+function qualityOf(v: ModelVariant | null): string {
+  const d = v?.defaults;
+  if (!d?.width || !d?.height) return '720p';
+  return pixelsOf(d) < (pixelsOf(QUALITY['480p']) + pixelsOf(QUALITY['720p'])) / 2 ? '480p' : '720p';
+}
+
+// The version's own size for the quality it is made for, the standard size otherwise.
+function sizeFor(v: ModelVariant | null, quality: string): { width: number; height: number } {
+  const d = v?.defaults;
+  if (d?.width && d?.height && quality === qualityOf(v)) return { width: d.width, height: d.height };
+  return QUALITY[quality];
+}
 
 function RadioGroup({
   label,
@@ -59,12 +75,10 @@ function RadioGroup({
   );
 }
 
-function estimateSeconds(m: CatalogModel | undefined, secs: number, quality: string): number {
-  const base = m ? variantOf(m)?.est_seconds_5s_720p_16gb : undefined;
+function estimateSeconds(v: ModelVariant | null, secs: number, quality: string): number {
+  const base = v?.est_seconds_5s_720p_16gb;
   if (!base) return 0;
-  const q = QUALITY[quality] ?? QUALITY['720p'];
-  const pixels = (q.width * q.height) / (QUALITY['720p'].width * QUALITY['720p'].height);
-  return base * (secs / 5) * pixels;
+  return base * (secs / 5) * (pixelsOf(sizeFor(v, quality)) / pixelsOf(QUALITY['720p']));
 }
 
 export function Create({ preselect }: { preselect: string | null }) {
@@ -75,7 +89,8 @@ export function Create({ preselect }: { preselect: string | null }) {
   const [prompt, setPrompt] = useState('');
   const [imagePath, setImagePath] = useState<string | null>(null);
   const [secs, setSecs] = useState(5);
-  const [quality, setQuality] = useState('720p');
+  // The quality the user picked, kept only for the model version it was picked for.
+  const [picked, setPicked] = useState<{ version: string; quality: string } | null>(null);
   const [run, setRun] = useState('');
   const [selected, setSelected] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -103,13 +118,18 @@ export function Create({ preselect }: { preselect: string | null }) {
 
   const model = installedModels.find((m) => m.id === modelId);
   const engineInstalled = !!state.engine?.installed;
+  const variant = model ? variantOf(model) : null;
+  const version = `${modelId}/${variant?.id ?? ''}`;
+  const quality = picked?.version === version ? picked.quality : qualityOf(variant);
+  const tooLarge =
+    !!variant?.defaults?.width && pixelsOf(sizeFor(variant, quality)) > 1.25 * pixelsOf(variant.defaults);
 
   // Start the engines once Create is open and the engine is installed.
   const gpuKey = activeGpus.map((g) => g.index).join(',');
   useEffect(() => {
     if (!engineInstalled || !activeGpus.length) return;
     const missing = activeGpus.some((g) => state.engines[g.index]?.state !== 'ready');
-    if (missing) startEngines().catch((e) => setError(`Could not start the engine: ${e instanceof Error ? e.message : String(e)}`));
+    if (missing) void restartEngines();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [engineInstalled, gpuKey]);
 
@@ -131,12 +151,12 @@ export function Create({ preselect }: { preselect: string | null }) {
     if (model && !canPhoto && imagePath) setImagePath(null);
   }, [model, canPhoto, imagePath]);
 
-  const est = estimateSeconds(model, secs, quality);
+  const est = estimateSeconds(variant, secs, quality);
 
   const onGenerate = async () => {
     if (!model) return;
     setConfirming(false);
-    const v = variantOf(model);
+    const v = variant;
     if (!v) {
       setError('This model has no usable variant.');
       return;
@@ -144,7 +164,7 @@ export function Create({ preselect }: { preselect: string | null }) {
     setError('');
     setBusy(true);
     try {
-      const q = QUALITY[quality];
+      const q = sizeFor(v, quality);
       const fps = v.defaults.fps || 24;
       const frames = Math.round((secs * fps) / 8) * 8 + 1;
       let first: string | null = null;
@@ -172,6 +192,15 @@ export function Create({ preselect }: { preselect: string | null }) {
       setError(`Could not start the video: ${e instanceof Error ? e.message : String(e)}`);
     } finally {
       setBusy(false);
+    }
+  };
+
+  const restartEngines = async () => {
+    setError('');
+    try {
+      await startEngines();
+    } catch (e) {
+      setError(`Could not start the engine: ${e instanceof Error ? e.message : String(e)}`);
     }
   };
 
@@ -307,7 +336,12 @@ export function Create({ preselect }: { preselect: string | null }) {
             <label htmlFor="res" className="label">
               Quality
             </label>
-            <select id="res" className="input" value={quality} onChange={(e) => setQuality(e.target.value)}>
+            <select
+              id="res"
+              className="input"
+              value={quality}
+              onChange={(e) => setPicked({ version, quality: e.target.value })}
+            >
               {Object.keys(QUALITY).map((q) => (
                 <option key={q} value={q}>
                   {q}
@@ -316,6 +350,13 @@ export function Create({ preselect }: { preselect: string | null }) {
             </select>
           </div>
         </div>
+
+        {tooLarge && (
+          <div className="warn-box" role="note">
+            This version of the model is made for {qualityOf(variant)}. {quality} is much slower, may look worse and may run
+            out of video memory.
+          </div>
+        )}
 
         {runOptions.length > 0 ? (
           <RadioGroup label="Run on" value={run} options={runOptions} onChange={setRun} />
@@ -330,7 +371,10 @@ export function Create({ preselect }: { preselect: string | null }) {
         )}
         {engineFailed && (
           <div className="alert" role="alert">
-            The engine did not start on the chosen GPU. See the log in the Framely logs folder.
+            The engine stopped or did not start on the chosen GPU. See the log in the Framely logs folder.{' '}
+            <button type="button" className="link-btn" onClick={() => void restartEngines()}>
+              Start it again
+            </button>
           </div>
         )}
 

@@ -27,7 +27,7 @@ Framely/
 
 ## Hardware detection (Rust, no external tools needed)
 - GPUs: DXGI `EnumAdapters1` -> name, vendor id (0x10DE NVIDIA, 0x1002 AMD, 0x8086 Intel), DedicatedVideoMemory. Skip "Microsoft Basic Render Driver"/software adapters.
-- NVIDIA driver version: `nvidia-smi --query-gpu=driver_version,name,memory.total --format=csv,noheader` if present (ships with driver). Min driver for cu128 torch: 570.
+- NVIDIA driver version: `nvidia-smi --query-gpu=uuid,pci.device_id,pci.sub_device_id,driver_version,name,memory.total --format=csv,noheader` if present (ships with driver), 8 s limit. A DXGI adapter is matched to its nvidia-smi line by PCI ids / name, never by position. Min driver for cu128 torch: 570.
 - AMD: map name -> gfx arch (RX 9070*/9060* -> gfx1201/gfx1200, RX 7900* -> gfx1100, RX 7800/7700* -> gfx1101, RX 7600* -> gfx1102; others = unsupported/experimental).
 - Intel Arc: XPU backend (A-series / B-series).
 - RAM: GlobalMemoryStatusEx. Disks: free space per fixed NTFS/ReFS drive (GetDiskFreeSpaceExW) and `ssd` per drive: `DeviceIoControl(\\.\X:, IOCTL_STORAGE_QUERY_PROPERTY, StorageDeviceSeekPenaltyProperty)`, no seek penalty = SSD; any failure = unknown = `ssd: false`.
@@ -50,7 +50,8 @@ Never pass `--disable-dynamic-vram` to ComfyUI (caused RAM blowups before).
 Engine step 8 and normal runs use no other special flags. Low-memory mode adds flags (see "Engine run").
 
 ## Engine run
-- One ComfyUI process per selected GPU: `python main.py --listen 127.0.0.1 --port <free port> --extra-model-paths-config <yaml> --output-directory <tmp>`; env `CUDA_VISIBLE_DEVICES=<index>` (cuda) / `HIP_VISIBLE_DEVICES` (rocm) / `ZE_AFFINITY_MASK` (xpu). Windows: CREATE_NO_WINDOW, kill whole process tree on app exit (Job Object).
+- One ComfyUI process per selected GPU: `python main.py --listen 127.0.0.1 --port <free port> --disable-metadata --extra-model-paths-config <yaml> --output-directory <tmp>`; env `CUDA_VISIBLE_DEVICES=<index>` (cuda; the card's UUID when there are several NVIDIA cards) / `HIP_VISIBLE_DEVICES` (rocm) / `ZE_AFFINITY_MASK` (xpu). Windows: CREATE_NO_WINDOW, kill whole process tree on app exit (Job Object).
+- **Engine states** (per GPU): starting, ready, switching, error; no entry = stopped. An error engine is replaced by the next `start_engines`; a job ends with an error when its engine is gone. An engine is restarted by `generate` when the mode or the models folder differs. Only one copy of the app runs (single-instance).
 - Logs to `%LOCALAPPDATA%\Framely\logs\engine-<gpu>.log`.
 - **Low-memory mode:** for a job whose variant is `low_memory` on that GPU (see Fit below), that GPU's ComfyUI runs with the extra flags `--fast-disk --cache-none --disable-pinned-memory` (read the model from the SSD, no cache, no pinned RAM). `generate` restarts the GPU's engine if it runs in the other mode, and waits until it is ready; normal jobs get the normal flags back. It refuses (clear message) to switch mode while a video is running on that GPU. Order inside `generate`: (1) validate the job and load the workflow, (2) check the GPU is allowed (`engine_gpus`: supported, selected, installed backend), (3) take the per-GPU reservation (held until the job is registered), (4) switch mode. A bad job never restarts an engine. While the engine is switching, a placeholder entry keeps `start_engines` from starting a second engine on that GPU. Proven on a 32 GB PC with MiniMax H3 (needs 48 GB): peak RAM 7.5 GB, peak VRAM 15.3 GB, 12 min for 2.3 s at 480p.
 
@@ -67,7 +68,8 @@ Engine step 8 and normal runs use no other special flags. Low-memory mode adds f
      "defaults": { "width": 1280, "height": 704, "frames": 121, "fps": 24, "steps": 20 },
      "est_seconds_5s_720p_16gb": 234 } ] } ] }
 ```
-Fit per GPU: **well** if vram >= rec_vram and ram >= rec_ram; **slow** if vram >= min_vram and ram >= min_ram; else **no** (with reason). Pick the best variant that fits (highest quality first).
+Fit per GPU: **well** if vram >= rec_vram and ram >= rec_ram; **slow** if vram >= min_vram and ram >= min_ram; else **no** (with reason). Pick the best variant that fits (highest quality first). The model's own `fit` / `chosen_variant` come only from the GPUs that run engines; `fit_per_gpu` lists all.
+Downloads are refused when the bytes still missing plus 5 GB do not fit on the models drive. An installed model whose catalog files changed shows as not installed, and Install fetches what is missing. With the remote catalog, its workflow files are fetched from the remote first (bundled copy as fallback).
 **Low-memory mode:** a variant that fails ONLY on RAM (video memory is fine) is **slow** with `low_memory: true` when the models folder is on an SSD and the PC has at least 16 GB RAM (below that it stays **no** with the plain RAM reason) (reason: "Runs in low-memory mode: reads the model from your SSD instead of RAM. Slower."). On a hard disk it stays **no**, and the reason says to move the models folder to an SSD. A normal slow variant is preferred over a low-memory one. The UI shows an amber warning on the model card and in Create, and asks for one confirm click before Generate.
 When no variant fits, `download_gb` is the size of the lightest variant (never 0). `blocker` ("ram" | "vram" | "other") says why a model is **no**; the disabled button on the card reads "Needs more RAM", "Needs a bigger GPU" or "Won't run on this PC" from it.
 Workflow templates use placeholders replaced by the app: `{{PROMPT}}`, `{{NEG_PROMPT}}`, `{{WIDTH}}`, `{{HEIGHT}}`, `{{FRAMES}}`, `{{FPS}}`, `{{STEPS}}`, `{{SEED}}`, `{{IMAGE}}` (uploaded filename), `{{OUT_PREFIX}}`. Values replace the whole JSON string `"{{X}}"` (numbers become numbers).
